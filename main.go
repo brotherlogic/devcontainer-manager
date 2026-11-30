@@ -809,8 +809,6 @@ func run(ctx context.Context, cfg *config) error {
 		}
 	}
 
-	sortReposByLastUpdated(repos)
-
 	projectRepoMap := make(map[string]string)
 	for _, repo := range repos {
 		parts := strings.Split(repo, "/")
@@ -839,6 +837,13 @@ func run(ctx context.Context, cfg *config) error {
 		}
 	}
 	syncCacheWithRunning(running)
+
+	if hasUnstartedRepo(repos, running) {
+		sortReposByLastUpdated(repos)
+	} else {
+		log.Printf("All base devcontainers are already running; skipping pushed_at refresh.")
+		sortReposFromCache(repos)
+	}
 
 	// Process manual Up requests that are in DCM_RECEIVED state
 	maxConcurrencyLimit := cfg.maxConcurrency
@@ -1654,49 +1659,169 @@ func deleteContainer(repo, id string) error {
 	return deleteContainerOnly(repo, id)
 }
 
-func sortReposByLastUpdated(repos []string) {
-	log.Printf("Sorting repositories by most recently touched...")
-	type RepoUpdate struct {
-		Name     string
-		PushedAt time.Time
+type repoPushedAtCacheEntry struct {
+	pushedAt  time.Time
+	fetchedAt time.Time
+}
+
+type repoUpdate struct {
+	name     string
+	pushedAt time.Time
+}
+
+var (
+	repoPushedAtCacheMu  sync.RWMutex
+	repoPushedAtCache    = make(map[string]repoPushedAtCacheEntry)
+	repoPushedAtCacheTTL = 3 * time.Hour
+	repoSortNow          = time.Now
+)
+
+var fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+	cmd := exec.Command("gh", "api", fmt.Sprintf("repos/%s", repo), "--jq", ".pushed_at")
+	out, err := cmd.Output()
+	if err != nil {
+		return time.Time{}, err
+	}
+	pushedAtStr := strings.TrimSpace(string(out))
+	// Remove quotes if present from jq output
+	pushedAtStr = strings.Trim(pushedAtStr, "\"")
+	t, err := time.Parse(time.RFC3339, pushedAtStr)
+	if err != nil {
+		return time.Time{}, fmt.Errorf("parse pushed_at %q: %w", pushedAtStr, err)
+	}
+	return t, nil
+}
+
+func resetRepoPushedAtCache() {
+	repoPushedAtCacheMu.Lock()
+	defer repoPushedAtCacheMu.Unlock()
+	repoPushedAtCache = make(map[string]repoPushedAtCacheEntry)
+}
+
+func hasUnstartedRepo(repos []string, running map[string]bool) bool {
+	for _, repo := range repos {
+		parts := strings.Split(repo, "/")
+		id := parts[len(parts)-1]
+		if !running[id] {
+			return true
+		}
+	}
+	return false
+}
+
+func applyRepoUpdatesSort(repos []string, updates []repoUpdate) {
+	sort.SliceStable(updates, func(i, j int) bool {
+		return updates[i].pushedAt.After(updates[j].pushedAt)
+	})
+	for i, update := range updates {
+		repos[i] = update.name
+	}
+}
+
+func sortReposFromCache(repos []string) {
+	if len(repos) <= 1 {
+		return
 	}
 
-	updates := make([]RepoUpdate, len(repos))
-	var wg sync.WaitGroup
-
+	updates := make([]repoUpdate, len(repos))
+	repoPushedAtCacheMu.RLock()
 	for i, repo := range repos {
-		wg.Add(1)
-		go func(index int, r string) {
-			defer wg.Done()
-			updates[index].Name = r
+		updates[i] = repoUpdate{
+			name:     repo,
+			pushedAt: repoPushedAtCache[repo].pushedAt,
+		}
+	}
+	repoPushedAtCacheMu.RUnlock()
 
-			cmd := exec.Command("gh", "api", fmt.Sprintf("repos/%s", r), "--jq", ".pushed_at")
-			out, err := cmd.Output()
-			if err == nil {
-				pushedAtStr := strings.TrimSpace(string(out))
-				// Remove quotes if present from jq output
-				pushedAtStr = strings.Trim(pushedAtStr, "\"")
-				t, err := time.Parse(time.RFC3339, pushedAtStr)
-				if err == nil {
-					updates[index].PushedAt = t
-				} else {
-					log.Printf("Warning: failed to parse pushed_at for %s: %v", r, err)
-				}
-			} else {
+	applyRepoUpdatesSort(repos, updates)
+}
+
+func sortReposByLastUpdated(repos []string) {
+	if len(repos) <= 1 {
+		return
+	}
+
+	now := repoSortNow()
+	updates := make([]repoUpdate, len(repos))
+	var uniqueToFetch []string
+	seenToFetch := make(map[string]bool)
+	prevEntries := make(map[string]repoPushedAtCacheEntry)
+
+	repoPushedAtCacheMu.RLock()
+	for i, repo := range repos {
+		entry, ok := repoPushedAtCache[repo]
+		updates[i] = repoUpdate{
+			name:     repo,
+			pushedAt: entry.pushedAt,
+		}
+		if !ok || now.Sub(entry.fetchedAt) >= repoPushedAtCacheTTL {
+			if !seenToFetch[repo] {
+				seenToFetch[repo] = true
+				uniqueToFetch = append(uniqueToFetch, repo)
+				prevEntries[repo] = entry
+			}
+		}
+	}
+	repoPushedAtCacheMu.RUnlock()
+
+	if len(uniqueToFetch) == 0 {
+		log.Printf("Sorting %d repositories from pushed_at cache...", len(repos))
+		applyRepoUpdatesSort(repos, updates)
+		return
+	}
+
+	log.Printf("Sorting repositories by most recently touched (fetching %d/%d uncached or expired repos)...", len(uniqueToFetch), len(repos))
+
+	type fetchResult struct {
+		pushedAt time.Time
+		err      error
+	}
+	results := make(map[string]fetchResult, len(uniqueToFetch))
+	var resultsMu sync.Mutex
+	var wg sync.WaitGroup
+	sem := make(chan struct{}, 10)
+
+	for _, repo := range uniqueToFetch {
+		wg.Add(1)
+		sem <- struct{}{}
+		go func(r string) {
+			defer wg.Done()
+			defer func() { <-sem }()
+			t, err := fetchRepoPushedAtProvider(r)
+			if err != nil {
 				log.Printf("Warning: failed to fetch pushed_at for %s: %v", r, err)
 			}
-		}(i, repo)
+			resultsMu.Lock()
+			results[r] = fetchResult{pushedAt: t, err: err}
+			resultsMu.Unlock()
+		}(repo)
 	}
-
 	wg.Wait()
 
-	sort.SliceStable(updates, func(i, j int) bool {
-		return updates[i].PushedAt.After(updates[j].PushedAt)
-	})
-
-	for i, update := range updates {
-		repos[i] = update.Name
+	repoPushedAtCacheMu.Lock()
+	for repo, res := range results {
+		if res.err == nil {
+			repoPushedAtCache[repo] = repoPushedAtCacheEntry{
+				pushedAt:  res.pushedAt,
+				fetchedAt: now,
+			}
+		} else {
+			prev := prevEntries[repo]
+			repoPushedAtCache[repo] = repoPushedAtCacheEntry{
+				pushedAt:  prev.pushedAt,
+				fetchedAt: now,
+			}
+		}
 	}
+	repoPushedAtCacheMu.Unlock()
+
+	for i, repo := range repos {
+		if res, ok := results[repo]; ok && res.err == nil {
+			updates[i].pushedAt = res.pushedAt
+		}
+	}
+
+	applyRepoUpdatesSort(repos, updates)
 }
 
 var getConfigDir = func() string {

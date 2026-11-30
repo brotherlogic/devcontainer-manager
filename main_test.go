@@ -6425,3 +6425,414 @@ func TestNotifyPeerContainers_ActivePeer_RetriesTransientErrors(t *testing.T) {
 		}
 	})
 }
+
+func TestSortReposByLastUpdated_SortsAndCachesWithinTTL(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	origNow := repoSortNow
+	origTTL := repoPushedAtCacheTTL
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		repoSortNow = origNow
+		repoPushedAtCacheTTL = origTTL
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	currentNow := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repoSortNow = func() time.Time { return currentNow }
+	repoPushedAtCacheTTL = 3 * time.Hour
+
+	timestamps := map[string]time.Time{
+		"owner/oldest": time.Date(2026, 11, 1, 0, 0, 0, 0, time.UTC),
+		"owner/newest": time.Date(2026, 11, 29, 0, 0, 0, 0, time.UTC),
+		"owner/middle": time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC),
+	}
+
+	var fetchCount int32
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		atomic.AddInt32(&fetchCount, 1)
+		return timestamps[repo], nil
+	}
+
+	repos := []string{"owner/oldest", "owner/middle", "owner/newest"}
+	sortReposByLastUpdated(repos)
+
+	if got := atomic.LoadInt32(&fetchCount); got != 3 {
+		t.Fatalf("expected 3 initial fetches, got %d", got)
+	}
+	wantOrder := []string{"owner/newest", "owner/middle", "owner/oldest"}
+	for i, want := range wantOrder {
+		if repos[i] != want {
+			t.Errorf("initial sort index %d: expected %s, got %s", i, want, repos[i])
+		}
+	}
+
+	// Subsequent call 5 minutes later (within 3h TTL) should make 0 additional fetches.
+	currentNow = currentNow.Add(5 * time.Minute)
+	reposSecond := []string{"owner/oldest", "owner/middle", "owner/newest"}
+	sortReposByLastUpdated(reposSecond)
+
+	if got := atomic.LoadInt32(&fetchCount); got != 3 {
+		t.Fatalf("expected 0 additional fetches within TTL (still 3 total), got %d", got)
+	}
+	for i, want := range wantOrder {
+		if reposSecond[i] != want {
+			t.Errorf("cached sort index %d: expected %s, got %s", i, want, reposSecond[i])
+		}
+	}
+}
+
+func TestSortReposByLastUpdated_RefreshesAfterTTLExpiry(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	origNow := repoSortNow
+	origTTL := repoPushedAtCacheTTL
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		repoSortNow = origNow
+		repoPushedAtCacheTTL = origTTL
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	currentNow := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repoSortNow = func() time.Time { return currentNow }
+	repoPushedAtCacheTTL = 3 * time.Hour
+
+	var mu sync.Mutex
+	timestamps := map[string]time.Time{
+		"owner/repo-a": time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC),
+		"owner/repo-b": time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC),
+	}
+	var fetchCount int32
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		atomic.AddInt32(&fetchCount, 1)
+		mu.Lock()
+		defer mu.Unlock()
+		return timestamps[repo], nil
+	}
+
+	repos := []string{"owner/repo-b", "owner/repo-a"}
+	sortReposByLastUpdated(repos)
+	if repos[0] != "owner/repo-a" || repos[1] != "owner/repo-b" {
+		t.Fatalf("unexpected initial order: %v", repos)
+	}
+
+	// Update repo-b to be newer and advance clock past TTL.
+	mu.Lock()
+	timestamps["owner/repo-b"] = time.Date(2026, 11, 29, 14, 0, 0, 0, time.UTC)
+	mu.Unlock()
+	currentNow = currentNow.Add(3*time.Hour + time.Minute)
+
+	reposAfter := []string{"owner/repo-a", "owner/repo-b"}
+	sortReposByLastUpdated(reposAfter)
+
+	if got := atomic.LoadInt32(&fetchCount); got != 4 {
+		t.Fatalf("expected 4 total fetches after TTL expiry, got %d", got)
+	}
+	if reposAfter[0] != "owner/repo-b" || reposAfter[1] != "owner/repo-a" {
+		t.Errorf("expected refreshed order [owner/repo-b, owner/repo-a], got %v", reposAfter)
+	}
+}
+
+func TestSortReposByLastUpdated_OnlyFetchesUncachedRepos(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	origNow := repoSortNow
+	origTTL := repoPushedAtCacheTTL
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		repoSortNow = origNow
+		repoPushedAtCacheTTL = origTTL
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	currentNow := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repoSortNow = func() time.Time { return currentNow }
+	repoPushedAtCacheTTL = 3 * time.Hour
+
+	timestamps := map[string]time.Time{
+		"owner/repo-a": time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC),
+		"owner/repo-b": time.Date(2026, 11, 20, 0, 0, 0, 0, time.UTC),
+		"owner/repo-c": time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC),
+	}
+
+	var mu sync.Mutex
+	var fetched []string
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		mu.Lock()
+		fetched = append(fetched, repo)
+		mu.Unlock()
+		return timestamps[repo], nil
+	}
+
+	repos1 := []string{"owner/repo-a", "owner/repo-b"}
+	sortReposByLastUpdated(repos1)
+
+	currentNow = currentNow.Add(10 * time.Minute)
+	mu.Lock()
+	fetched = nil
+	mu.Unlock()
+
+	repos2 := []string{"owner/repo-a", "owner/repo-b", "owner/repo-c"}
+	sortReposByLastUpdated(repos2)
+
+	mu.Lock()
+	defer mu.Unlock()
+	if len(fetched) != 1 || fetched[0] != "owner/repo-c" {
+		t.Fatalf("expected only [owner/repo-c] to be fetched, got %v", fetched)
+	}
+	wantOrder := []string{"owner/repo-c", "owner/repo-b", "owner/repo-a"}
+	for i, want := range wantOrder {
+		if repos2[i] != want {
+			t.Errorf("index %d: expected %s, got %s", i, want, repos2[i])
+		}
+	}
+}
+
+func TestSortReposByLastUpdated_FetchFailurePreservesStaleAndThrottlesRetries(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	origNow := repoSortNow
+	origTTL := repoPushedAtCacheTTL
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		repoSortNow = origNow
+		repoPushedAtCacheTTL = origTTL
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	currentNow := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repoSortNow = func() time.Time { return currentNow }
+	repoPushedAtCacheTTL = 3 * time.Hour
+
+	var mu sync.Mutex
+	failRepoA := false
+	timestamps := map[string]time.Time{
+		"owner/repo-a": time.Date(2026, 11, 28, 0, 0, 0, 0, time.UTC),
+		"owner/repo-b": time.Date(2026, 11, 15, 0, 0, 0, 0, time.UTC),
+	}
+
+	var fetchCount int32
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		atomic.AddInt32(&fetchCount, 1)
+		mu.Lock()
+		defer mu.Unlock()
+		if repo == "owner/repo-a" && failRepoA {
+			return time.Time{}, errors.New("rate limit exceeded")
+		}
+		return timestamps[repo], nil
+	}
+
+	repos := []string{"owner/repo-b", "owner/repo-a"}
+	sortReposByLastUpdated(repos)
+	if repos[0] != "owner/repo-a" {
+		t.Fatalf("expected owner/repo-a first initially, got %v", repos)
+	}
+
+	// Expire TTL and make repo-a fail on refresh.
+	mu.Lock()
+	failRepoA = true
+	mu.Unlock()
+	currentNow = currentNow.Add(4 * time.Hour)
+
+	reposOnFailure := []string{"owner/repo-b", "owner/repo-a"}
+	sortReposByLastUpdated(reposOnFailure)
+	if got := atomic.LoadInt32(&fetchCount); got != 4 {
+		t.Fatalf("expected 4 total fetches after expiry, got %d", got)
+	}
+	if reposOnFailure[0] != "owner/repo-a" || reposOnFailure[1] != "owner/repo-b" {
+		t.Errorf("expected stale timestamp for owner/repo-a to preserve order, got %v", reposOnFailure)
+	}
+
+	// Retry 5 minutes later should not re-fetch the failed repo immediately.
+	currentNow = currentNow.Add(5 * time.Minute)
+	reposRetry := []string{"owner/repo-b", "owner/repo-a"}
+	sortReposByLastUpdated(reposRetry)
+	if got := atomic.LoadInt32(&fetchCount); got != 4 {
+		t.Fatalf("expected 0 additional fetches 5m after failure (still 4 total), got %d", got)
+	}
+}
+
+func TestSortReposByLastUpdated_SingleOrEmptyRepoSkipsFetch(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	var fetchCount int32
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		atomic.AddInt32(&fetchCount, 1)
+		return time.Now(), nil
+	}
+
+	sortReposByLastUpdated(nil)
+	sortReposByLastUpdated([]string{})
+	sortReposByLastUpdated([]string{"owner/only-one"})
+
+	if got := atomic.LoadInt32(&fetchCount); got != 0 {
+		t.Errorf("expected 0 fetches for empty/single repo slices, got %d", got)
+	}
+}
+
+func TestRun_SkipsSortReposFetchWhenAllBaseContainersRunning(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	origGHProvider := gitHubClientProvider
+	origCmdRunner := commandRunner
+	origConfigDir := getConfigDir
+	origGlobalCache := globalCache
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		gitHubClientProvider = origGHProvider
+		commandRunner = origCmdRunner
+		getConfigDir = origConfigDir
+		globalCache = origGlobalCache
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	tmpDir := t.TempDir()
+	getConfigDir = func() string { return tmpDir }
+	globalCache = srvPkg.NewCache()
+
+	tmpFile, err := os.CreateTemp("", "container_list_*")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	if _, err := tmpFile.WriteString("owner/repo-a\nowner/repo-b\n"); err != nil {
+		t.Fatalf("failed to write temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	var fetchCount int32
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		atomic.AddInt32(&fetchCount, 1)
+		return time.Now(), nil
+	}
+
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, errors.New("no github client in test")
+	}
+
+	var cmdMu sync.Mutex
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		cmdMu.Lock()
+		defer cmdMu.Unlock()
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			return []byte(`[{"id": "repo-a"}, {"id": "repo-b"}]`), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte("repo-a|sh.loft.devpod.workspace.id=repo-a\nrepo-b|sh.loft.devpod.workspace.id=repo-b\n"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{
+		once:               true,
+		containerList:      tmpFile.Name(),
+		maxIssueContainers: 5,
+	}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+
+	if got := atomic.LoadInt32(&fetchCount); got != 0 {
+		t.Errorf("expected 0 pushed_at fetches when all base containers are running, got %d", got)
+	}
+}
+
+func TestRun_FetchesSortReposOnceWhenBaseContainerUnstarted(t *testing.T) {
+	origProvider := fetchRepoPushedAtProvider
+	origNow := repoSortNow
+	origTTL := repoPushedAtCacheTTL
+	origGHProvider := gitHubClientProvider
+	origCmdRunner := commandRunner
+	origConfigDir := getConfigDir
+	origGlobalCache := globalCache
+	defer func() {
+		fetchRepoPushedAtProvider = origProvider
+		repoSortNow = origNow
+		repoPushedAtCacheTTL = origTTL
+		gitHubClientProvider = origGHProvider
+		commandRunner = origCmdRunner
+		getConfigDir = origConfigDir
+		globalCache = origGlobalCache
+		resetRepoPushedAtCache()
+	}()
+	resetRepoPushedAtCache()
+
+	tmpDir := t.TempDir()
+	getConfigDir = func() string { return tmpDir }
+	globalCache = srvPkg.NewCache()
+
+	currentNow := time.Date(2026, 11, 29, 12, 0, 0, 0, time.UTC)
+	repoSortNow = func() time.Time { return currentNow }
+	repoPushedAtCacheTTL = 3 * time.Hour
+
+	tmpFile, err := os.CreateTemp("", "container_list_*")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+	if _, err := tmpFile.WriteString("owner/repo-a\nowner/repo-b\n"); err != nil {
+		t.Fatalf("failed to write temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	timestamps := map[string]time.Time{
+		"owner/repo-a": time.Date(2026, 11, 10, 0, 0, 0, 0, time.UTC),
+		"owner/repo-b": time.Date(2026, 11, 25, 0, 0, 0, 0, time.UTC),
+	}
+	var fetchCount int32
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		atomic.AddInt32(&fetchCount, 1)
+		return timestamps[repo], nil
+	}
+
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, errors.New("no github client in test")
+	}
+
+	var cmdMu sync.Mutex
+	var upOrder []string
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		cmdMu.Lock()
+		defer cmdMu.Unlock()
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			// Only repo-a is running; repo-b is unstarted.
+			return []byte(`[{"id": "repo-a"}]`), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte("repo-a|sh.loft.devpod.workspace.id=repo-a\n"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "up" {
+			upOrder = append(upOrder, strings.Join(args, " "))
+		}
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{
+		once:               true,
+		containerList:      tmpFile.Name(),
+		maxIssueContainers: 5,
+	}
+
+	// First cycle: repo-b is unstarted -> should fetch pushed_at for both repos (2 calls).
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error on first cycle: %v", err)
+	}
+	if got := atomic.LoadInt32(&fetchCount); got != 2 {
+		t.Fatalf("expected 2 pushed_at fetches on first cycle, got %d", got)
+	}
+
+	// Second cycle 5 minutes later (still unstarted, within TTL) -> 0 additional fetches.
+	currentNow = currentNow.Add(5 * time.Minute)
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error on second cycle: %v", err)
+	}
+	if got := atomic.LoadInt32(&fetchCount); got != 2 {
+		t.Errorf("expected 0 additional pushed_at fetches on second cycle within TTL, got %d total", got)
+	}
+}
