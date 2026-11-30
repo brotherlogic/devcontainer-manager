@@ -4852,6 +4852,301 @@ func TestGetRepoCompositeSHA_TransientErrors(t *testing.T) {
 	})
 }
 
+func TestIsScriptCandidate(t *testing.T) {
+	tests := []struct {
+		token string
+		want  bool
+	}{
+		// Accepted relative script paths
+		{token: "./postCreate.sh", want: true},
+		{token: "postCreate.sh", want: true},
+		{token: ".devcontainer/postCreate.sh", want: true},
+		{token: "scripts/setup.py", want: true},
+		{token: "scripts/init.bash", want: true},
+		{token: "bin/run.zsh", want: true},
+		{token: "tools/check.pl", want: true},
+		{token: "tools/check.rb", want: true},
+		{token: "scripts/build.js", want: true},
+		{token: "scripts/build.ts", want: true},
+
+		// Home paths
+		{token: "~/.seraphine-automation", want: false},
+		{token: "~/.kube", want: false},
+		{token: "~/.kube-localhost/.", want: false},
+		{token: "~/.kube/", want: false},
+		{token: "~/scripts/setup.sh", want: false},
+
+		// Absolute paths
+		{token: "/home/vscode/.local/bin/agy", want: false},
+		{token: "/opt/arm/arm/runui.py", want: false},
+		{token: "/dev/null", want: false},
+		{token: "/etc/arm/config/arm.yaml", want: false},
+
+		// Shell variables / expansions
+		{token: "${localEnv:HOME}/arm/{config,media,logs}", want: false},
+		{token: "${containerWorkspaceFolder}/postCreate.sh", want: false},
+		{token: "$HOME/setup.sh", want: false},
+
+		// Redirections & shell metacharacters
+		{token: "2>/dev/null", want: false},
+		{token: ">/dev/null", want: false},
+		{token: "2>&1", want: false},
+		{token: "/opt/arm/setup/*", want: false},
+		{token: "source=/var/run/dbus", want: false},
+
+		// Multi-word quoted strings (whitespace)
+		{token: "mkdir -p /home/arm/media/{completed,raw,transcode} /home/arm/logs && true", want: false},
+		{token: "pgrep -f runui.py > /dev/null || nohup python3 /opt/arm/arm/runui.py > /home/arm/logs/armui.log 2>&1 &", want: false},
+		{token: "Prepaare for the week", want: false},
+
+		// Non-script relative paths & directory paths
+		{token: ".devcontainer/.env.auth", want: false},
+		{token: "origin/main", want: false},
+		{token: "./cmd/prober", want: false},
+		{token: "scripts/", want: false},
+		{token: "scripts/.", want: false},
+		{token: ".", want: false},
+		{token: "..", want: false},
+		{token: "../outside.sh", want: false},
+		{token: "a/../../outside.sh", want: false},
+		{token: ".sh", want: false},
+
+		// URLs, flags, and builtins
+		{token: "https://example.com/install.sh", want: false},
+		{token: "--dangerously-skip-permissions", want: false},
+		{token: "bash", want: false},
+		{token: "cat", want: false},
+	}
+
+	for _, tc := range tests {
+		got := isScriptCandidate(tc.token)
+		if got != tc.want {
+			t.Errorf("isScriptCandidate(%q) = %v, want %v", tc.token, got, tc.want)
+		}
+	}
+}
+
+func TestExtractScriptsFromJSON(t *testing.T) {
+	equalSlices := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+
+	tests := []struct {
+		name string
+		json string
+		want []string
+	}{
+		{
+			name: "initializeCommand redirection only",
+			json: `{"initializeCommand": "cat ~/.seraphine-automation > .devcontainer/.env.auth"}`,
+			want: nil,
+		},
+		{
+			name: "redirection targets ignored even with .sh extension",
+			json: `{"initializeCommand": "cat ~/.seraphine-automation > .devcontainer/generated.sh && echo hi >> scripts/out.sh"}`,
+			want: nil,
+		},
+		{
+			name: "gemclust style devcontainer.json",
+			json: `{
+				"initializeCommand": "cat ~/.seraphine-automation > .devcontainer/.env.auth",
+				"postCreateCommand": "./postCreate.sh",
+				"postStartCommand": "mkdir -p ~/.kube && cp -a ~/.kube-localhost/. ~/.kube/ 2>/dev/null || true"
+			}`,
+			want: []string{"postCreate.sh"},
+		},
+		{
+			name: "focus style devcontainer.json",
+			json: `{
+				"postCreateCommand": "./postCreate.sh",
+				"postStartCommand": "tmux has-session -t focus 2>/dev/null || tmux new-session -d -s focus /home/vscode/.local/bin/agy --dangerously-skip-permissions -i \"Prepaare for the week\""
+			}`,
+			want: []string{"postCreate.sh"},
+		},
+		{
+			name: "brarm style devcontainer.json",
+			json: `{
+				"initializeCommand": "mkdir -p ${localEnv:HOME}/arm/{config,media,logs}",
+				"postCreateCommand": "bash -c 'mkdir -p /home/arm/media/{completed,raw,transcode} /home/arm/logs && [ -f /etc/arm/config/arm.yaml ] || cp -n /opt/arm/setup/* /etc/arm/config/ 2>/dev/null || true'",
+				"postStartCommand": "bash -c 'pgrep -f runui.py > /dev/null || nohup python3 /opt/arm/arm/runui.py > /home/arm/logs/armui.log 2>&1 &'"
+			}`,
+			want: nil,
+		},
+		{
+			name: "redirection followed by chained legitimate script",
+			json: `{"postCreateCommand": "echo hi > /dev/null && ./postCreate.sh"}`,
+			want: []string{"postCreate.sh"},
+		},
+		{
+			name: "legitimate script with redirection",
+			json: `{"postCreateCommand": "./postCreate.sh > /tmp/out.log 2>&1"}`,
+			want: []string{"postCreate.sh"},
+		},
+		{
+			name: "array command with legitimate script",
+			json: `{"postCreateCommand": ["bash", "./scripts/setup.py", "--verbose"]}`,
+			want: []string{"scripts/setup.py"},
+		},
+		{
+			name: "array command with bash -c inline shell script",
+			json: `{"postStartCommand": ["bash", "-c", "pgrep -f runui.py > /dev/null || python3 /opt/arm/arm/runui.py"]}`,
+			want: nil,
+		},
+		{
+			name: "regex fallback on malformed JSON",
+			json: `{
+				"image": "mcr.microsoft.com/devcontainers/base:noble",
+				"TZ": "America/Los_Angeles",
+				"initializeCommand": "cat ~/.seraphine-automation > .devcontainer/.env.auth",
+				"postCreateCommand": "./postCreate.sh",
+				invalid json trailing
+			}`,
+			want: []string{"postCreate.sh"},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			got := extractScriptsFromJSON(tc.json)
+			if !equalSlices(got, tc.want) {
+				t.Errorf("extractScriptsFromJSON() = %v, want %v", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestGetRepoCompositeSHA_NoBogusRequests(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("only requests devcontainer.json and legitimate script", func(t *testing.T) {
+		var mu sync.Mutex
+		var requestedPaths []string
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		devcontainerJSON := `{
+			"initializeCommand": "cat ~/.seraphine-automation > .devcontainer/.env.auth",
+			"postCreateCommand": "./postCreate.sh",
+			"postStartCommand": "mkdir -p ~/.kube && cp -a ~/.kube-localhost/. ~/.kube/ 2>/dev/null || true"
+		}`
+		encodedJSON := base64.StdEncoding.EncodeToString([]byte(devcontainerJSON))
+
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requestedPaths = append(requestedPaths, r.URL.Path)
+			mu.Unlock()
+
+			switch r.URL.Path {
+			case "/repos/owner/repo/contents/.devcontainer/devcontainer.json":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprintf(w, `{"type":"file","sha":"devsha","content":"%s","encoding":"base64"}`, encodedJSON)
+			case "/repos/owner/repo/contents/postCreate.sh":
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprint(w, `{"type":"file","sha":"scriptsha"}`)
+			default:
+				w.WriteHeader(http.StatusNotFound)
+			}
+		})
+
+		compositeSHA, found, err := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !found {
+			t.Fatalf("expected found=true")
+		}
+		expectedSHA := "devcontainer.json:devsha|postCreate.sh:scriptsha"
+		if compositeSHA != expectedSHA {
+			t.Errorf("expected compositeSHA %q, got %q", expectedSHA, compositeSHA)
+		}
+
+		expectedRequests := []string{
+			"/repos/owner/repo/contents/.devcontainer/devcontainer.json",
+			"/repos/owner/repo/contents/postCreate.sh",
+		}
+		if len(requestedPaths) != len(expectedRequests) {
+			t.Fatalf("expected %d requests %v, got %d requests %v", len(expectedRequests), expectedRequests, len(requestedPaths), requestedPaths)
+		}
+		for i, wantPath := range expectedRequests {
+			if requestedPaths[i] != wantPath {
+				t.Errorf("request[%d] = %q, want %q", i, requestedPaths[i], wantPath)
+			}
+		}
+	})
+
+	t.Run("missing .devcontainer/missing.sh does not double-prefix .devcontainer", func(t *testing.T) {
+		var mu sync.Mutex
+		var requestedPaths []string
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		devcontainerJSON := `{"postCreateCommand": ".devcontainer/missing.sh"}`
+		encodedJSON := base64.StdEncoding.EncodeToString([]byte(devcontainerJSON))
+
+		mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			requestedPaths = append(requestedPaths, r.URL.Path)
+			mu.Unlock()
+
+			if r.URL.Path == "/repos/owner/repo/contents/.devcontainer/devcontainer.json" {
+				w.Header().Set("Content-Type", "application/json")
+				w.WriteHeader(http.StatusOK)
+				fmt.Fprintf(w, `{"type":"file","sha":"devsha","content":"%s","encoding":"base64"}`, encodedJSON)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+		})
+
+		compositeSHA, found, err := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil {
+			t.Fatalf("unexpected error: %v", err)
+		}
+		if !found {
+			t.Fatalf("expected found=true")
+		}
+		if compositeSHA != "devcontainer.json:devsha" {
+			t.Errorf("expected compositeSHA %q, got %q", "devcontainer.json:devsha", compositeSHA)
+		}
+
+		expectedRequests := []string{
+			"/repos/owner/repo/contents/.devcontainer/devcontainer.json",
+			"/repos/owner/repo/contents/.devcontainer/missing.sh",
+		}
+		if len(requestedPaths) != len(expectedRequests) {
+			t.Fatalf("expected %d requests %v, got %d requests %v", len(expectedRequests), expectedRequests, len(requestedPaths), requestedPaths)
+		}
+		for i, wantPath := range expectedRequests {
+			if requestedPaths[i] != wantPath {
+				t.Errorf("request[%d] = %q, want %q", i, requestedPaths[i], wantPath)
+			}
+		}
+	})
+}
+
 func TestFindPeerIssueContainers(t *testing.T) {
 	workspaces := []DevpodWorkspace{
 		{ID: "devcontainer-manager-100"},
