@@ -838,6 +838,8 @@ func run(ctx context.Context, cfg *config) error {
 	}
 	syncCacheWithRunning(running)
 
+	// Defer sorting until running base containers are known so pushed_at refreshes
+	// can be skipped when all base devcontainers are already active.
 	if hasUnstartedRepo(repos, running) {
 		sortReposByLastUpdated(repos)
 	} else {

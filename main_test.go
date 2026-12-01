@@ -6826,6 +6826,12 @@ func TestRun_FetchesSortReposOnceWhenBaseContainerUnstarted(t *testing.T) {
 	if got := atomic.LoadInt32(&fetchCount); got != 2 {
 		t.Fatalf("expected 2 pushed_at fetches on first cycle, got %d", got)
 	}
+	cmdMu.Lock()
+	firstCycleUps := append([]string(nil), upOrder...)
+	cmdMu.Unlock()
+	if len(firstCycleUps) != 1 || !strings.Contains(firstCycleUps[0], "owner/repo-b") || strings.Contains(firstCycleUps[0], "owner/repo-a") {
+		t.Fatalf("expected only owner/repo-b to be started via devpod up, got %v", firstCycleUps)
+	}
 
 	// Second cycle 5 minutes later (still unstarted, within TTL) -> 0 additional fetches.
 	currentNow = currentNow.Add(5 * time.Minute)
