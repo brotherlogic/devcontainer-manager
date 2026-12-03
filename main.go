@@ -1882,10 +1882,22 @@ func extractTokens(cmd string) []string {
 
 func isScriptCandidate(token string) bool {
 	token = strings.TrimSpace(token)
-	if token == "" {
+	if token == "" || strings.HasPrefix(token, "-") {
 		return false
 	}
-	if strings.HasPrefix(token, "-") {
+	if strings.ContainsAny(token, " \t\n\r") {
+		return false
+	}
+	if strings.HasPrefix(token, "~") || strings.HasPrefix(token, "/") {
+		return false
+	}
+	if strings.Contains(token, "://") {
+		return false
+	}
+	if strings.ContainsAny(token, "$><*?{}[]`;&|()=") {
+		return false
+	}
+	if strings.HasSuffix(token, "/") || strings.HasSuffix(token, "/.") {
 		return false
 	}
 	builtins := map[string]bool{
@@ -1899,16 +1911,45 @@ func isScriptCandidate(token string) bool {
 	if builtins[token] {
 		return false
 	}
+	cleaned := normalizePath(token)
+	if cleaned == "" || cleaned == "." || cleaned == ".." || strings.HasPrefix(cleaned, "../") || strings.HasPrefix(cleaned, "/") {
+		return false
+	}
+	base := path.Base(cleaned)
 	extensions := []string{".sh", ".bash", ".zsh", ".py", ".pl", ".rb", ".js", ".ts"}
 	for _, ext := range extensions {
-		if strings.HasSuffix(token, ext) {
+		if strings.HasSuffix(base, ext) && len(base) > len(ext) {
 			return true
 		}
 	}
-	if (strings.HasPrefix(token, "/") || strings.HasPrefix(token, "./") || strings.HasPrefix(token, "../") || strings.Contains(token, "/")) && !strings.Contains(token, "://") {
+	return false
+}
+
+func isRedirectionOperator(token string) bool {
+	if token == "&>" || token == "&>>" {
 		return true
 	}
-	return false
+	op := strings.TrimLeft(token, "0123456789")
+	return op == ">" || op == ">>" || op == "<" || op == ">|"
+}
+
+func filterScriptCandidates(tokens []string) []string {
+	var candidates []string
+	skipNext := false
+	for _, token := range tokens {
+		if skipNext {
+			skipNext = false
+			continue
+		}
+		if isRedirectionOperator(token) {
+			skipNext = true
+			continue
+		}
+		if isScriptCandidate(token) {
+			candidates = append(candidates, normalizePath(token))
+		}
+	}
+	return candidates
 }
 
 func normalizePath(p string) string {
@@ -1944,21 +1985,15 @@ func extractScriptsFromJSON(jsonContent string) []string {
 
 		switch v := val.(type) {
 		case string:
-			for _, token := range extractTokens(v) {
-				if isScriptCandidate(token) {
-					candidates = append(candidates, normalizePath(token))
-				}
-			}
+			candidates = append(candidates, filterScriptCandidates(extractTokens(v))...)
 		case []interface{}:
+			var items []string
 			for _, item := range v {
 				if s, ok := item.(string); ok {
-					for _, token := range extractTokens(s) {
-						if isScriptCandidate(token) {
-							candidates = append(candidates, normalizePath(token))
-						}
-					}
+					items = append(items, s)
 				}
 			}
+			candidates = append(candidates, filterScriptCandidates(items)...)
 		}
 	}
 
@@ -1979,11 +2014,7 @@ func extractScriptsViaRegex(content string) []string {
 	matches := re.FindAllStringSubmatch(content, -1)
 	for _, match := range matches {
 		if len(match) > 1 {
-			for _, token := range extractTokens(match[1]) {
-				if isScriptCandidate(token) {
-					result = append(result, normalizePath(token))
-				}
-			}
+			result = append(result, filterScriptCandidates(extractTokens(match[1]))...)
 		}
 	}
 
@@ -2101,7 +2132,7 @@ func getRepoCompositeSHA(ctx context.Context, client *github.Client, repo string
 		}
 		if ok {
 			shaMap[scriptPath] = sha
-		} else {
+		} else if !strings.HasPrefix(scriptPath, ".devcontainer/") {
 			fallbackPath := path.Join(".devcontainer", scriptPath)
 			sha, ok, err := getFileSHA(ctx, client, owner, repoName, fallbackPath, ref)
 			if err != nil {
