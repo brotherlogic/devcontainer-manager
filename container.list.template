@@ -1,5 +1,6 @@
 # List of devcontainers to be managed and synced
 brotherlogic/adventofcode
+brotherlogic/adventofcode-agentic
 brotherlogic/auth
 brotherlogic/bandcamplib
 brotherlogic/bandcampserver
