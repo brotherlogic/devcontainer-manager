@@ -1211,31 +1211,29 @@ func run(ctx context.Context, cfg *config) error {
 				partsRepo := strings.Split(repo, "/")
 				if len(partsRepo) == 2 {
 					owner, repoName := partsRepo[0], partsRepo[1]
-					if cachedIssue, ok := openIssuesByContainerID[id]; ok {
+					var issue *github.Issue
+					if cachedIssue, ok := openIssuesByContainerID[id]; ok && cachedIssue != nil {
+						issue = cachedIssue
 						fetchedIssues[id] = fetchedIssueResult{issue: cachedIssue}
+					} else {
+						var resp *github.Response
+						var errGet error
+						issue, resp, errGet = getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
+						fetchedIssues[id] = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
+						if errGet != nil {
+							log.Printf("Warning: failed to get issue %d from %s for devpod %s: %v", issueNumber, repo, id, errGet)
+							issue = nil
+						}
+					}
+					if issue != nil {
 						runningIssues = append(runningIssues, issueContainer{
 							id:          id,
 							repo:        repo,
 							owner:       owner,
 							repoName:    repoName,
 							issueNumber: issueNumber,
-							updatedAt:   cachedIssue.GetUpdatedAt().Time,
+							updatedAt:   issue.GetUpdatedAt().Time,
 						})
-					} else {
-						issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
-						fetchedIssues[id] = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
-						if errGet == nil {
-							runningIssues = append(runningIssues, issueContainer{
-								id:          id,
-								repo:        repo,
-								owner:       owner,
-								repoName:    repoName,
-								issueNumber: issueNumber,
-								updatedAt:   issue.GetUpdatedAt().Time,
-							})
-						} else {
-							log.Printf("Warning: failed to get issue %d from %s for devpod %s: %v", issueNumber, repo, id, errGet)
-						}
 					}
 				}
 			}
@@ -1287,7 +1285,7 @@ func run(ctx context.Context, cfg *config) error {
 
 				res, ok := fetchedIssues[id]
 				if !ok {
-					if cachedIssue, cached := openIssuesByContainerID[id]; cached {
+					if cachedIssue, cached := openIssuesByContainerID[id]; cached && cachedIssue != nil {
 						res = fetchedIssueResult{issue: cachedIssue}
 						fetchedIssues[id] = res
 					} else {
