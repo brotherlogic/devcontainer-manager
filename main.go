@@ -1987,7 +1987,9 @@ func extractScriptsFromJSON(jsonContent string) []string {
 		case string:
 			candidates = append(candidates, filterScriptCandidates(extractTokens(v))...)
 		case []interface{}:
-			var items []string
+			// Array commands are exec-form argv tokens; do not run extractTokens on
+			// elements so inline scripts (e.g. ["bash", "-c", "..."]) are not split.
+			items := make([]string, 0, len(v))
 			for _, item := range v {
 				if s, ok := item.(string); ok {
 					items = append(items, s)
