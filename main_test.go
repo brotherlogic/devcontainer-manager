@@ -1639,7 +1639,7 @@ func TestListOpenIssuesProvider_Success(t *testing.T) {
 		t.Errorf("expected commandName 'gh', got '%s'", commandName)
 	}
 
-	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--search", "assignee:*", "--limit", "300", "--json", "number,title,labels,assignees,body"}
+	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--search", "assignee:*", "--limit", "300", "--json", "number,title,labels,assignees,body,updatedAt,state"}
 	if len(commandArgs) != len(expectedArgs) {
 		t.Fatalf("expected %d args, got %d", len(expectedArgs), len(commandArgs))
 	}
@@ -1699,7 +1699,7 @@ func TestListOpenIssuesProvider_WithBody(t *testing.T) {
 		t.Errorf("expected commandName 'gh', got '%s'", commandName)
 	}
 
-	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--search", "assignee:*", "--limit", "300", "--json", "number,title,labels,assignees,body"}
+	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--search", "assignee:*", "--limit", "300", "--json", "number,title,labels,assignees,body,updatedAt,state"}
 	if len(commandArgs) != len(expectedArgs) {
 		t.Fatalf("expected %d args, got %d", len(expectedArgs), len(commandArgs))
 	}
@@ -5485,12 +5485,16 @@ func TestRun_ReusesFetchedIssueStateAcrossHibernationAndCleanup(t *testing.T) {
 	listOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repo string) ([]*github.Issue, error) {
 		num := 5
 		title := "Open issue 5"
+		state := "open"
+		updatedAt := github.Timestamp{Time: time.Date(2026, 5, 31, 12, 0, 0, 0, time.UTC)}
 		lbl := "seraphine-bug"
 		login := "brotherlogic-automation"
 		return []*github.Issue{
 			{
 				Number:    &num,
 				Title:     &title,
+				State:     &state,
+				UpdatedAt: &updatedAt,
 				Labels:    []*github.Label{{Name: &lbl}},
 				Assignee:  &github.User{Login: &login},
 				Assignees: []*github.User{{Login: &login}},
@@ -5547,8 +5551,8 @@ func TestRun_ReusesFetchedIssueStateAcrossHibernationAndCleanup(t *testing.T) {
 	if got := atomic.LoadInt32(&issue4Calls); got != 1 {
 		t.Errorf("expected GET issues/4 to be called exactly once, got %d", got)
 	}
-	if got := atomic.LoadInt32(&issue5Calls); got != 1 {
-		t.Errorf("expected GET issues/5 to be called exactly once, got %d", got)
+	if got := atomic.LoadInt32(&issue5Calls); got != 0 {
+		t.Errorf("expected GET issues/5 to be called 0 times (reused from listOpenIssuesProvider), got %d", got)
 	}
 }
 
@@ -6422,6 +6426,351 @@ func TestNotifyPeerContainers_ActivePeer_RetriesTransientErrors(t *testing.T) {
 		defer mu.Unlock()
 		if repo102Called {
 			t.Errorf("expected repo-102 NOT to be notified after context cancellation")
+		}
+	})
+}
+
+func TestListOpenIssuesProvider_ParsesUpdatedAtAndState(t *testing.T) {
+	originalCommandRunner := commandRunner
+	defer func() { commandRunner = originalCommandRunner }()
+
+	mockJSON := `[
+		{
+			"number": 169,
+			"title": "Test issue with state and updatedAt",
+			"state": "OPEN",
+			"updatedAt": "2026-11-30T01:51:49Z",
+			"labels": [{"name": "seraphine-bug"}]
+		},
+		{
+			"number": 170,
+			"title": "Test issue with omitted state",
+			"updatedAt": "2026-11-30T02:01:13Z",
+			"labels": [{"name": "seraphine-bug"}]
+		}
+	]`
+
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		return []byte(mockJSON), nil
+	}
+
+	issues, err := listOpenIssuesProvider(context.Background(), nil, "brotherlogic", "devcontainer-manager")
+	if err != nil {
+		t.Fatalf("listOpenIssuesProvider failed: %v", err)
+	}
+	if len(issues) != 2 {
+		t.Fatalf("expected 2 issues, got %d", len(issues))
+	}
+
+	expectedTime1, _ := time.Parse(time.RFC3339, "2026-11-30T01:51:49Z")
+	if issues[0].GetState() != "open" {
+		t.Errorf("expected normalized state 'open', got %q", issues[0].GetState())
+	}
+	if !issues[0].GetUpdatedAt().Time.Equal(expectedTime1) {
+		t.Errorf("expected updatedAt %v, got %v", expectedTime1, issues[0].GetUpdatedAt().Time)
+	}
+
+	expectedTime2, _ := time.Parse(time.RFC3339, "2026-11-30T02:01:13Z")
+	if issues[1].GetState() != "open" {
+		t.Errorf("expected omitted state to default to 'open', got %q", issues[1].GetState())
+	}
+	if !issues[1].GetUpdatedAt().Time.Equal(expectedTime2) {
+		t.Errorf("expected updatedAt %v, got %v", expectedTime2, issues[1].GetUpdatedAt().Time)
+	}
+}
+
+func TestRun_HibernationAndCleanupReuseListOpenIssuesProvider(t *testing.T) {
+	oldGetConfigDir := getConfigDir
+	tempDir := t.TempDir()
+	getConfigDir = func() string { return tempDir }
+	defer func() { getConfigDir = oldGetConfigDir }()
+
+	tmpFile, err := os.CreateTemp("", "container_list_*")
+	if err != nil {
+		t.Fatalf("failed to create temp file: %v", err)
+	}
+	defer os.Remove(tmpFile.Name())
+
+	if _, err := tmpFile.WriteString("test-owner/test-repo\n"); err != nil {
+		t.Fatalf("failed to write to temp file: %v", err)
+	}
+	tmpFile.Close()
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client := github.NewClient(nil)
+	u, _ := url.Parse(server.URL + "/")
+	client.BaseURL = u
+	client.UploadURL = u
+
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return client, nil
+	}
+
+	originalListProvider := listOpenIssuesProvider
+	defer func() { listOpenIssuesProvider = originalListProvider }()
+	listOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repo string) ([]*github.Issue, error) {
+		mkIssue := func(num int, title string, updatedAt time.Time, labels ...string) *github.Issue {
+			n := num
+			ti := title
+			st := "open"
+			ts := github.Timestamp{Time: updatedAt}
+			login := "brotherlogic-automation"
+			var lbls []*github.Label
+			for _, l := range labels {
+				name := l
+				lbls = append(lbls, &github.Label{Name: &name})
+			}
+			return &github.Issue{
+				Number:    &n,
+				Title:     &ti,
+				State:     &st,
+				UpdatedAt: &ts,
+				Labels:    lbls,
+				Assignee:  &github.User{Login: &login},
+				Assignees: []*github.User{{Login: &login}},
+			}
+		}
+		return []*github.Issue{
+			mkIssue(1, "Issue 1 oldest", time.Date(2026, 5, 31, 10, 0, 0, 0, time.UTC), "seraphine-bug"),
+			mkIssue(2, "Issue 2 middle", time.Date(2026, 5, 31, 11, 0, 0, 0, time.UTC), "seraphine-bug"),
+			mkIssue(3, "Issue 3 newest", time.Date(2026, 5, 31, 12, 0, 0, 0, time.UTC), "seraphine-bug"),
+			mkIssue(4, "Issue 4 unlabeled", time.Date(2026, 5, 31, 13, 0, 0, 0, time.UTC)),
+		}, nil
+	}
+
+	originalCommandRunner := commandRunner
+	defer func() { commandRunner = originalCommandRunner }()
+	var capturedCommands [][]string
+	var mu sync.Mutex
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		mu.Lock()
+		capturedCommands = append(capturedCommands, append([]string{name}, args...))
+		mu.Unlock()
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			return []byte(`[{"id": "test-repo"}, {"id": "test-repo-1"}, {"id": "test-repo-2"}, {"id": "test-repo-3"}, {"id": "test-repo-4"}]`), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte(
+				"test-repo|sh.loft.devpod.workspace.id=test-repo\n" +
+					"test-repo-1|sh.loft.devpod.workspace.id=test-repo-1\n" +
+					"test-repo-2|sh.loft.devpod.workspace.id=test-repo-2\n" +
+					"test-repo-3|sh.loft.devpod.workspace.id=test-repo-3\n" +
+					"test-repo-4|sh.loft.devpod.workspace.id=test-repo-4\n",
+			), nil
+		}
+		return []byte("success"), nil
+	}
+
+	var issue1Calls, issue2Calls, issue3Calls, issue4Calls int32
+	mux.HandleFunc("/repos/test-owner/test-repo/issues/1", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&issue1Calls, 1)
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"number": 1, "state": "open", "updated_at": "2026-05-31T10:00:00Z", "labels": [{"name": "seraphine-bug"}]}`)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/issues/1/labels", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `[]`)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/issues/1/labels/", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/issues/2", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&issue2Calls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/issues/3", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&issue3Calls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/issues/4", func(w http.ResponseWriter, r *http.Request) {
+		atomic.AddInt32(&issue4Calls, 1)
+		w.WriteHeader(http.StatusInternalServerError)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contents/.devcontainer/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	mux.HandleFunc("/repos/test-owner/test-repo/contents/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+
+	cfg := &config{
+		once:               true,
+		containerList:      tmpFile.Name(),
+		maxIssueContainers: 3,
+	}
+
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Only adjustIssueLabels on the hibernated issue #1 may fetch GET /issues/1;
+	// hibernation and cleanup loops must make 0 GET calls for any open assigned issue.
+	if got := atomic.LoadInt32(&issue1Calls); got > 1 {
+		t.Errorf("expected at most 1 GET /issues/1 call (only from adjustIssueLabels), got %d", got)
+	}
+	if got := atomic.LoadInt32(&issue2Calls); got != 0 {
+		t.Errorf("expected 0 GET /issues/2 calls, got %d", got)
+	}
+	if got := atomic.LoadInt32(&issue3Calls); got != 0 {
+		t.Errorf("expected 0 GET /issues/3 calls, got %d", got)
+	}
+	if got := atomic.LoadInt32(&issue4Calls); got != 0 {
+		t.Errorf("expected 0 GET /issues/4 calls, got %d", got)
+	}
+
+	mu.Lock()
+	defer mu.Unlock()
+	var stopped1, stopped4, deleted4, stopped2, deleted2, stopped3, deleted3 bool
+	for _, cmd := range capturedCommands {
+		if len(cmd) >= 3 && cmd[0] == devpodExe {
+			switch cmd[1] {
+			case "stop":
+				switch cmd[2] {
+				case "test-repo-1":
+					stopped1 = true
+				case "test-repo-2":
+					stopped2 = true
+				case "test-repo-3":
+					stopped3 = true
+				case "test-repo-4":
+					stopped4 = true
+				}
+			case "delete":
+				switch cmd[2] {
+				case "test-repo-2":
+					deleted2 = true
+				case "test-repo-3":
+					deleted3 = true
+				case "test-repo-4":
+					deleted4 = true
+				}
+			}
+		}
+	}
+
+	if !stopped1 {
+		t.Errorf("expected oldest container test-repo-1 to be stopped for hibernation")
+	}
+	if !stopped4 || !deleted4 {
+		t.Errorf("expected unlabeled container test-repo-4 to be stopped and deleted during cleanup, got stopped=%v deleted=%v", stopped4, deleted4)
+	}
+	if stopped2 || deleted2 || stopped3 || deleted3 {
+		t.Errorf("expected active containers test-repo-2 and test-repo-3 not to be stopped/deleted, got 2=(%v,%v) 3=(%v,%v)", stopped2, deleted2, stopped3, deleted3)
+	}
+}
+
+func TestWithGitHubRetry_RateLimitShortCircuit(t *testing.T) {
+	t.Run("short-circuits when reset exceeds backoff window", func(t *testing.T) {
+		var callCount int
+		start := time.Now()
+		err := withGitHubRetry(context.Background(), func() (*github.Response, error) {
+			callCount++
+			return nil, &github.RateLimitError{
+				Rate: github.Rate{
+					Limit:     5000,
+					Remaining: 0,
+					Reset:     github.Timestamp{Time: time.Now().Add(10 * time.Minute)},
+				},
+				Message: "API rate limit exceeded",
+			}
+		})
+		elapsed := time.Since(start)
+
+		if err == nil {
+			t.Fatalf("expected error, got nil")
+		}
+		if callCount != 1 {
+			t.Errorf("expected 1 call without retries, got %d", callCount)
+		}
+		if elapsed >= 100*time.Millisecond {
+			t.Errorf("expected immediate return (<100ms), took %v", elapsed)
+		}
+	})
+
+	t.Run("retries when reset is within backoff window", func(t *testing.T) {
+		var callCount int
+		err := withGitHubRetry(context.Background(), func() (*github.Response, error) {
+			callCount++
+			if callCount == 1 {
+				return nil, &github.RateLimitError{
+					Rate: github.Rate{
+						Limit:     5000,
+						Remaining: 0,
+						Reset:     github.Timestamp{Time: time.Now().Add(50 * time.Millisecond)},
+					},
+					Message: "API rate limit exceeded",
+				}
+			}
+			return &github.Response{Response: &http.Response{StatusCode: http.StatusOK}}, nil
+		})
+
+		if err != nil {
+			t.Fatalf("expected nil error after retry, got %v", err)
+		}
+		if callCount != 2 {
+			t.Errorf("expected 2 calls, got %d", callCount)
+		}
+	})
+
+	t.Run("retries when reset timestamp is zero", func(t *testing.T) {
+		var callCount int
+		err := withGitHubRetry(context.Background(), func() (*github.Response, error) {
+			callCount++
+			if callCount == 1 {
+				return nil, &github.RateLimitError{
+					Message: "API rate limit exceeded",
+				}
+			}
+			return &github.Response{Response: &http.Response{StatusCode: http.StatusOK}}, nil
+		})
+
+		if err != nil {
+			t.Fatalf("expected nil error after retry, got %v", err)
+		}
+		if callCount != 2 {
+			t.Errorf("expected 2 calls, got %d", callCount)
+		}
+	})
+
+	t.Run("getIssueWithRetry short-circuits on HTTP 403 with far X-RateLimit-Reset", func(t *testing.T) {
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		var calls int32
+		resetUnix := time.Now().Add(10 * time.Minute).Unix()
+		mux.HandleFunc("/repos/owner/repo/issues/99", func(w http.ResponseWriter, r *http.Request) {
+			atomic.AddInt32(&calls, 1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("X-RateLimit-Limit", "5000")
+			w.Header().Set("X-RateLimit-Remaining", "0")
+			w.Header().Set("X-RateLimit-Reset", fmt.Sprintf("%d", resetUnix))
+			w.WriteHeader(http.StatusForbidden)
+			fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+		})
+
+		_, _, err := getIssueWithRetry(context.Background(), client, "owner", "repo", 99)
+		if err == nil {
+			t.Fatalf("expected rate limit error, got nil")
+		}
+		var rateLimitErr *github.RateLimitError
+		if !errors.As(err, &rateLimitErr) {
+			t.Errorf("expected *github.RateLimitError, got %T: %v", err, err)
+		}
+		if got := atomic.LoadInt32(&calls); got != 1 {
+			t.Errorf("expected exactly 1 HTTP call without retries, got %d", got)
 		}
 	})
 }
