@@ -1639,7 +1639,7 @@ func TestListOpenIssuesProvider_Success(t *testing.T) {
 		t.Errorf("expected commandName 'gh', got '%s'", commandName)
 	}
 
-	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--search", "assignee:*", "--limit", "300", "--json", "number,title,labels,assignees,body"}
+	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--assignee", "*", "--limit", "300", "--json", "number,title,labels,assignees,body"}
 	if len(commandArgs) != len(expectedArgs) {
 		t.Fatalf("expected %d args, got %d", len(expectedArgs), len(commandArgs))
 	}
@@ -1699,7 +1699,7 @@ func TestListOpenIssuesProvider_WithBody(t *testing.T) {
 		t.Errorf("expected commandName 'gh', got '%s'", commandName)
 	}
 
-	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--search", "assignee:*", "--limit", "300", "--json", "number,title,labels,assignees,body"}
+	expectedArgs := []string{"issue", "list", "-R", "brotherlogic/devcontainer-manager", "--state", "open", "--assignee", "*", "--limit", "300", "--json", "number,title,labels,assignees,body"}
 	if len(commandArgs) != len(expectedArgs) {
 		t.Fatalf("expected %d args, got %d", len(expectedArgs), len(commandArgs))
 	}
