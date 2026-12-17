@@ -4852,6 +4852,502 @@ func TestGetRepoCompositeSHA_TransientErrors(t *testing.T) {
 	})
 }
 
+func TestGetRepoCompositeSHA_ConditionalETagRequests(t *testing.T) {
+	ctx := context.Background()
+
+	t.Run("unchanged files return cached data on 304 without redundant fetches", func(t *testing.T) {
+		var fullFetchCount atomic.Int64
+		var notModifiedCount atomic.Int64
+
+		devcontainerJSON := `{"postCreateCommand": "postCreate.sh"}`
+		encodedJSON := base64.StdEncoding.EncodeToString([]byte(devcontainerJSON))
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == `"etag-dev-1"` {
+				notModifiedCount.Add(1)
+				w.Header().Set("ETag", `"etag-dev-1"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			fullFetchCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"etag-dev-1"`)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"type":"file","sha":"devsha1","content":"%s","encoding":"base64"}`, encodedJSON)
+		})
+
+		mux.HandleFunc("/repos/owner/repo/contents/postCreate.sh", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == `"etag-script-1"` {
+				notModifiedCount.Add(1)
+				w.Header().Set("ETag", `"etag-script-1"`)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			fullFetchCount.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"etag-script-1"`)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"type":"file","sha":"scriptsha1"}`)
+		})
+
+		expectedSHA := "devcontainer.json:devsha1|postCreate.sh:scriptsha1"
+
+		sha1, found1, err1 := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err1 != nil || !found1 || sha1 != expectedSHA {
+			t.Fatalf("first call: expected (%q, true, nil), got (%q, %v, %v)", expectedSHA, sha1, found1, err1)
+		}
+
+		sha2, found2, err2 := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err2 != nil || !found2 || sha2 != expectedSHA {
+			t.Fatalf("second call: expected (%q, true, nil), got (%q, %v, %v)", expectedSHA, sha2, found2, err2)
+		}
+
+		if got := fullFetchCount.Load(); got != 2 {
+			t.Errorf("expected 2 full fetches (first call only), got %d", got)
+		}
+		if got := notModifiedCount.Load(); got != 2 {
+			t.Errorf("expected 2 304 Not Modified responses on second call, got %d", got)
+		}
+	})
+
+	t.Run("file changes are detected and cache updates ETag and content", func(t *testing.T) {
+		var mu sync.Mutex
+		devETag := `"etag-dev-1"`
+		devSHA := "devsha1"
+		devJSON := `{"postCreateCommand": "postCreate.sh"}`
+
+		scriptETag := `"etag-script-1"`
+		scriptSHA := "scriptsha1"
+
+		setupETag := `"etag-setup-1"`
+		setupSHA := "setupsha1"
+
+		var notModifiedCount atomic.Int64
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			curETag, curSHA, curJSON := devETag, devSHA, devJSON
+			mu.Unlock()
+
+			if r.Header.Get("If-None-Match") == curETag {
+				notModifiedCount.Add(1)
+				w.Header().Set("ETag", curETag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", curETag)
+			w.WriteHeader(http.StatusOK)
+			encoded := base64.StdEncoding.EncodeToString([]byte(curJSON))
+			fmt.Fprintf(w, `{"type":"file","sha":%q,"content":%q,"encoding":"base64"}`, curSHA, encoded)
+		})
+
+		mux.HandleFunc("/repos/owner/repo/contents/postCreate.sh", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			curETag, curSHA := scriptETag, scriptSHA
+			mu.Unlock()
+
+			if r.Header.Get("If-None-Match") == curETag {
+				notModifiedCount.Add(1)
+				w.Header().Set("ETag", curETag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", curETag)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"type":"file","sha":%q}`, curSHA)
+		})
+
+		mux.HandleFunc("/repos/owner/repo/contents/setup.sh", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == setupETag {
+				notModifiedCount.Add(1)
+				w.Header().Set("ETag", setupETag)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", setupETag)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"type":"file","sha":%q}`, setupSHA)
+		})
+
+		// 1. Initial fetch
+		got, found, err := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha1" {
+			t.Fatalf("initial fetch: got (%q, %v, %v)", got, found, err)
+		}
+
+		// 2. Update postCreate.sh
+		mu.Lock()
+		scriptETag = `"etag-script-2"`
+		scriptSHA = "scriptsha2"
+		mu.Unlock()
+
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha2" {
+			t.Fatalf("after script update: got (%q, %v, %v)", got, found, err)
+		}
+		if notModifiedCount.Load() != 1 {
+			t.Errorf("expected devcontainer.json to return 304 (count=1), got %d", notModifiedCount.Load())
+		}
+
+		// 3. Subsequent unchanged fetch hits 304 for both
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha2" {
+			t.Fatalf("after unchanged script update: got (%q, %v, %v)", got, found, err)
+		}
+		if notModifiedCount.Load() != 3 {
+			t.Errorf("expected 3 total 304 responses, got %d", notModifiedCount.Load())
+		}
+
+		// 4. Update devcontainer.json to reference setup.sh
+		mu.Lock()
+		devETag = `"etag-dev-2"`
+		devSHA = "devsha2"
+		devJSON = `{"postCreateCommand": "setup.sh"}`
+		mu.Unlock()
+
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha2|setup.sh:setupsha1" {
+			t.Fatalf("after devcontainer.json update: got (%q, %v, %v)", got, found, err)
+		}
+
+		// 5. Subsequent unchanged fetch hits 304 for new files
+		before304 := notModifiedCount.Load()
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha2|setup.sh:setupsha1" {
+			t.Fatalf("after unchanged devcontainer.json update: got (%q, %v, %v)", got, found, err)
+		}
+		if notModifiedCount.Load()-before304 != 2 {
+			t.Errorf("expected 2 new 304 responses, got %d", notModifiedCount.Load()-before304)
+		}
+	})
+
+	t.Run("deleted file 404 evicts cached ETag", func(t *testing.T) {
+		var mu sync.Mutex
+		scriptExists := true
+		scriptETag := `"etag-script-1"`
+		scriptSHA := "scriptsha1"
+		var lastIfNoneMatch string
+
+		devcontainerJSON := `{"postCreateCommand": "postCreate.sh"}`
+		encodedJSON := base64.StdEncoding.EncodeToString([]byte(devcontainerJSON))
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == `"etag-dev-1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"etag-dev-1"`)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"type":"file","sha":"devsha1","content":"%s","encoding":"base64"}`, encodedJSON)
+		})
+
+		mux.HandleFunc("/repos/owner/repo/contents/postCreate.sh", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			exists, curETag, curSHA := scriptExists, scriptETag, scriptSHA
+			lastIfNoneMatch = r.Header.Get("If-None-Match")
+			mu.Unlock()
+
+			if !exists {
+				w.WriteHeader(http.StatusNotFound)
+				return
+			}
+			if lastIfNoneMatch == curETag {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", curETag)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"type":"file","sha":%q}`, curSHA)
+		})
+
+		mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/postCreate.sh", func(w http.ResponseWriter, r *http.Request) {
+			w.WriteHeader(http.StatusNotFound)
+		})
+
+		// 1. Initial fetch caches script ETag
+		got, found, err := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha1" {
+			t.Fatalf("initial fetch: got (%q, %v, %v)", got, found, err)
+		}
+
+		// 2. Delete script -> 404 should evict cached ETag
+		mu.Lock()
+		scriptExists = false
+		mu.Unlock()
+
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1" {
+			t.Fatalf("after delete: got (%q, %v, %v)", got, found, err)
+		}
+
+		// 3. Re-add script -> must not send stale If-None-Match
+		mu.Lock()
+		scriptExists = true
+		scriptETag = `"etag-script-2"`
+		scriptSHA = "scriptsha2"
+		mu.Unlock()
+
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha2" {
+			t.Fatalf("after recreate: got (%q, %v, %v)", got, found, err)
+		}
+		mu.Lock()
+		seenHeader := lastIfNoneMatch
+		mu.Unlock()
+		if seenHeader != "" {
+			t.Errorf("expected empty If-None-Match after 404 eviction, got %q", seenHeader)
+		}
+	})
+
+	t.Run("transient 403 error preserves cached ETag", func(t *testing.T) {
+		var mu sync.Mutex
+		return403 := false
+		var scriptNotModified atomic.Int64
+
+		devcontainerJSON := `{"postCreateCommand": "postCreate.sh"}`
+		encodedJSON := base64.StdEncoding.EncodeToString([]byte(devcontainerJSON))
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+			if r.Header.Get("If-None-Match") == `"etag-dev-1"` {
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"etag-dev-1"`)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprintf(w, `{"type":"file","sha":"devsha1","content":"%s","encoding":"base64"}`, encodedJSON)
+		})
+
+		mux.HandleFunc("/repos/owner/repo/contents/postCreate.sh", func(w http.ResponseWriter, r *http.Request) {
+			mu.Lock()
+			fail := return403
+			mu.Unlock()
+			if fail {
+				w.WriteHeader(http.StatusForbidden)
+				fmt.Fprint(w, `{"message":"API rate limit exceeded"}`)
+				return
+			}
+			if r.Header.Get("If-None-Match") == `"etag-script-1"` {
+				scriptNotModified.Add(1)
+				w.WriteHeader(http.StatusNotModified)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("ETag", `"etag-script-1"`)
+			w.WriteHeader(http.StatusOK)
+			fmt.Fprint(w, `{"type":"file","sha":"scriptsha1"}`)
+		})
+
+		// 1. Initial fetch
+		got, found, err := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha1" {
+			t.Fatalf("initial fetch: got (%q, %v, %v)", got, found, err)
+		}
+
+		// 2. Transient 403 error
+		mu.Lock()
+		return403 = true
+		mu.Unlock()
+
+		_, _, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err == nil {
+			t.Fatalf("expected error on 403, got nil")
+		}
+
+		// 3. Recover -> cached ETag should still be intact and yield 304
+		mu.Lock()
+		return403 = false
+		mu.Unlock()
+
+		got, found, err = getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+		if err != nil || !found || got != "devcontainer.json:devsha1|postCreate.sh:scriptsha1" {
+			t.Fatalf("after recovery: got (%q, %v, %v)", got, found, err)
+		}
+		if scriptNotModified.Load() != 1 {
+			t.Errorf("expected script ETag to be preserved across 403 and return 304, got %d", scriptNotModified.Load())
+		}
+	})
+
+	t.Run("cache is isolated across repo and ref", func(t *testing.T) {
+		var notModifiedCount atomic.Int64
+
+		mux := http.NewServeMux()
+		server := httptest.NewServer(mux)
+		defer server.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(server.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		handleDevJSON := func(repoKey string, refSHAs map[string]struct{ etag, sha string }) http.HandlerFunc {
+			return func(w http.ResponseWriter, r *http.Request) {
+				ref := r.URL.Query().Get("ref")
+				info, ok := refSHAs[ref]
+				if !ok {
+					w.WriteHeader(http.StatusNotFound)
+					return
+				}
+				if r.Header.Get("If-None-Match") == info.etag {
+					notModifiedCount.Add(1)
+					w.WriteHeader(http.StatusNotModified)
+					return
+				}
+				w.Header().Set("Content-Type", "application/json")
+				w.Header().Set("ETag", info.etag)
+				w.WriteHeader(http.StatusOK)
+				encoded := base64.StdEncoding.EncodeToString([]byte(`{}`))
+				fmt.Fprintf(w, `{"type":"file","sha":%q,"content":%q,"encoding":"base64"}`, info.sha, encoded)
+			}
+		}
+
+		mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/devcontainer.json", handleDevJSON("owner/repo", map[string]struct{ etag, sha string }{
+			"main":            {etag: `"etag-main"`, sha: "maindevsha"},
+			"feature/other_1": {etag: `"etag-feat"`, sha: "featdevsha"},
+		}))
+		mux.HandleFunc("/repos/other/repo/contents/.devcontainer/devcontainer.json", handleDevJSON("other/repo", map[string]struct{ etag, sha string }{
+			"main": {etag: `"etag-other"`, sha: "otherdevsha"},
+		}))
+
+		cases := []struct {
+			repo string
+			ref  string
+			want string
+		}{
+			{"owner/repo", "main", "devcontainer.json:maindevsha"},
+			{"owner/repo", "feature/other_1", "devcontainer.json:featdevsha"},
+			{"other/repo", "main", "devcontainer.json:otherdevsha"},
+		}
+
+		for _, tc := range cases {
+			got, found, err := getRepoCompositeSHA(ctx, client, tc.repo, tc.ref)
+			if err != nil || !found || got != tc.want {
+				t.Fatalf("first call (%s, %s): got (%q, %v, %v), want %q", tc.repo, tc.ref, got, found, err, tc.want)
+			}
+		}
+		for _, tc := range cases {
+			got, found, err := getRepoCompositeSHA(ctx, client, tc.repo, tc.ref)
+			if err != nil || !found || got != tc.want {
+				t.Fatalf("second call (%s, %s): got (%q, %v, %v), want %q", tc.repo, tc.ref, got, found, err, tc.want)
+			}
+		}
+
+		if notModifiedCount.Load() != 3 {
+			t.Errorf("expected 3 304 Not Modified responses across isolated keys, got %d", notModifiedCount.Load())
+		}
+	})
+}
+
+func TestGetRepoCompositeSHA_ConditionalETagConcurrent(t *testing.T) {
+	ctx := context.Background()
+	devcontainerJSON := `{"postCreateCommand": "postCreate.sh"}`
+	encodedJSON := base64.StdEncoding.EncodeToString([]byte(devcontainerJSON))
+
+	mux := http.NewServeMux()
+	server := httptest.NewServer(mux)
+	defer server.Close()
+
+	client := github.NewClient(nil)
+	u, _ := url.Parse(server.URL + "/")
+	client.BaseURL = u
+	client.UploadURL = u
+
+	mux.HandleFunc("/repos/owner/repo/contents/.devcontainer/devcontainer.json", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"etag-dev-conc"` {
+			w.Header().Set("ETag", `"etag-dev-conc"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"etag-dev-conc"`)
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprintf(w, `{"type":"file","sha":"devshaconc","content":"%s","encoding":"base64"}`, encodedJSON)
+	})
+
+	mux.HandleFunc("/repos/owner/repo/contents/postCreate.sh", func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("If-None-Match") == `"etag-script-conc"` {
+			w.Header().Set("ETag", `"etag-script-conc"`)
+			w.WriteHeader(http.StatusNotModified)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.Header().Set("ETag", `"etag-script-conc"`)
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"type":"file","sha":"scriptshaconc"}`)
+	})
+
+	const workers = 10
+	const iterations = 5
+	expected := "devcontainer.json:devshaconc|postCreate.sh:scriptshaconc"
+
+	var wg sync.WaitGroup
+	errs := make(chan error, workers*iterations)
+	for i := 0; i < workers; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := 0; j < iterations; j++ {
+				got, found, err := getRepoCompositeSHA(ctx, client, "owner/repo", "main")
+				if err != nil {
+					errs <- err
+					return
+				}
+				if !found || got != expected {
+					errs <- fmt.Errorf("unexpected result: found=%v got=%q", found, got)
+					return
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	close(errs)
+
+	for err := range errs {
+		t.Fatalf("concurrent call failed: %v", err)
+	}
+}
+
 func TestFindPeerIssueContainers(t *testing.T) {
 	workspaces := []DevpodWorkspace{
 		{ID: "devcontainer-manager-100"},
