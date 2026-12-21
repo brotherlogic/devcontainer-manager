@@ -25,6 +25,28 @@ import (
 	"google.golang.org/grpc/status"
 )
 
+func TestMain(m *testing.M) {
+	// Prevent unit tests from accidentally calling the live GitHub API or executing
+	// real external commands (gh, devpod, docker) when a test omits a mock.
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("gitHubClientProvider not mocked in test")
+	}
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		return nil, fmt.Errorf("commandRunner not mocked in test: %s %v", name, args)
+	}
+	os.Exit(m.Run())
+}
+
+func TestDefaultTestIsolation_NoLiveGitHubOrExternalCommands(t *testing.T) {
+	client, err := gitHubClientProvider()
+	if client != nil || err == nil {
+		t.Fatalf("expected default test gitHubClientProvider to return (nil, error), got (%v, %v)", client, err)
+	}
+	if _, err := commandRunner("gh", "issue", "create", "--title", "should-not-run"); err == nil {
+		t.Fatalf("expected default test commandRunner to return an error")
+	}
+}
+
 func TestParseFlags_Defaults(t *testing.T) {
 	cfg, err := parseFlags([]string{})
 	if err != nil {
@@ -2746,6 +2768,12 @@ func TestProcessManualUpRequest_AdjustsIssueLabels(t *testing.T) {
 }
 
 func TestProcessManualUpRequest_InjectsPrompt(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	originalCommandRunner := commandRunner
 	defer func() { commandRunner = originalCommandRunner }()
 
@@ -2920,6 +2948,12 @@ func TestTriggerRunLoop(t *testing.T) {
 }
 
 func TestProcessManualUpRequest_SSHURLConversion(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	originalCommandRunner := commandRunner
 	defer func() { commandRunner = originalCommandRunner }()
 
@@ -3050,6 +3084,12 @@ func TestManualIssueContainerNotCleanedUpWhenOpen(t *testing.T) {
 }
 
 func TestProcessManualUpRequest_HarnessPi_Success(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	oldInterval := pollingInterval
 	oldTimeout := pollingTimeout
 	pollingInterval = 1 * time.Millisecond
@@ -3145,6 +3185,12 @@ func TestProcessManualUpRequest_HarnessPi_Success(t *testing.T) {
 }
 
 func TestProcessManualUpRequest_HarnessPi_InstallationFailure(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	oldInterval := pollingInterval
 	oldTimeout := pollingTimeout
 	pollingInterval = 1 * time.Millisecond
@@ -3226,6 +3272,12 @@ func TestProcessManualUpRequest_HarnessPi_InstallationFailure(t *testing.T) {
 // TestProcessManualUpRequest_HarnessPi_InjectionFailure verifies that when HARNESS_PI command injection fails via tmux send-keys,
 // the devcontainer state is transitioned to DCM_FAILED and the container cleanup is triggered.
 func TestProcessManualUpRequest_HarnessPi_InjectionFailure(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	oldInterval := pollingInterval
 	oldTimeout := pollingTimeout
 	pollingInterval = 1 * time.Millisecond
@@ -4143,6 +4195,12 @@ func TestIsWorkspaceRunningInDocker(t *testing.T) {
 }
 
 func TestRun_DevpodWorkspaceMissingFromDocker_Recreated(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	tmpFile, err := os.CreateTemp("", "container_list_*")
 	if err != nil {
 		t.Fatalf("failed to create temp file: %v", err)
@@ -4198,6 +4256,12 @@ func TestRun_DevpodWorkspaceMissingFromDocker_Recreated(t *testing.T) {
 }
 
 func TestRun_DockerError_FallsBackToDevpodWorkspaceList(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	tmpFile, err := os.CreateTemp("", "container_list_*")
 	if err != nil {
 		t.Fatalf("failed to create temp file: %v", err)
@@ -4495,6 +4559,12 @@ func TestExtractTokenUsage_ContextTimeout(t *testing.T) {
 }
 
 func TestDeleteContainer_ExtractTokenUsageTimeout_ProceedsWithTeardown(t *testing.T) {
+	originalProvider := gitHubClientProvider
+	defer func() { gitHubClientProvider = originalProvider }()
+	gitHubClientProvider = func() (*github.Client, error) {
+		return nil, fmt.Errorf("no github client")
+	}
+
 	origCommandRunner := commandRunner
 	defer func() { commandRunner = origCommandRunner }()
 
