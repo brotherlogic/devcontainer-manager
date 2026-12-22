@@ -7090,12 +7090,80 @@ func TestReportEurorackFailure_PowerOn_CreateAndDeduplicateUnassigned(t *testing
 	// 3. Failure for a different triggering issue creates a new issue.
 	reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 88, errors.New("MIDI timeout"), "no output port")
 	mu.Lock()
-	defer mu.Unlock()
 	if len(created) != 2 {
+		mu.Unlock()
 		t.Fatalf("expected 2 created issues for distinct triggering issue #88, got %d", len(created))
 	}
 	if !strings.Contains(created[1].GetBody(), "brotherlogic/synth#88") {
+		mu.Unlock()
 		t.Errorf("expected second issue body to contain 'brotherlogic/synth#88', got:\n%s", created[1].GetBody())
+	} else {
+		mu.Unlock()
+	}
+
+	// 4. Failure for #7 must NOT falsely deduplicate against existing #77 issue.
+	reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 7, errors.New("HA 500"), "distinct issue 7")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(created) != 3 {
+		t.Fatalf("expected 3 created issues for distinct triggering issue #7, got %d", len(created))
+	}
+	if !strings.Contains(created[2].GetBody(), "brotherlogic/synth#7") {
+		t.Errorf("expected third issue body to contain 'brotherlogic/synth#7', got:\n%s", created[2].GetBody())
+	}
+}
+
+func TestContainsTriggerRef(t *testing.T) {
+	cases := []struct {
+		name       string
+		body       string
+		triggerRef string
+		want       bool
+	}{
+		{
+			name:       "empty trigger ref matches",
+			body:       "anything",
+			triggerRef: "",
+			want:       true,
+		},
+		{
+			name:       "exact owner/repo#num match",
+			body:       "* **Triggering Issue:** brotherlogic/synth#7\n",
+			triggerRef: "brotherlogic/synth#7",
+			want:       true,
+		},
+		{
+			name:       "prefix issue number does not match longer number",
+			body:       "* **Triggering Issue:** brotherlogic/synth#77\n",
+			triggerRef: "brotherlogic/synth#7",
+			want:       false,
+		},
+		{
+			name:       "different owner suffix does not match",
+			body:       "* **Triggering Issue:** other-brotherlogic/synth#7\n",
+			triggerRef: "brotherlogic/synth#7",
+			want:       false,
+		},
+		{
+			name:       "short #num matches full owner/repo#num",
+			body:       "* **Triggering Issue:** brotherlogic/synth#7\n",
+			triggerRef: "#7",
+			want:       true,
+		},
+		{
+			name:       "short #num does not match longer number",
+			body:       "* **Triggering Issue:** brotherlogic/synth#77\n",
+			triggerRef: "#7",
+			want:       false,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := containsTriggerRef(tc.body, tc.triggerRef); got != tc.want {
+				t.Errorf("containsTriggerRef(%q, %q) = %v, want %v", tc.body, tc.triggerRef, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -2745,6 +2745,35 @@ func reportEurorackFailure(ctx context.Context, client *github.Client, title, tr
 	}
 }
 
+func isTriggerRefIdentChar(b byte) bool {
+	return (b >= '0' && b <= '9') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		b == '_' || b == '-'
+}
+
+func containsTriggerRef(body, triggerRef string) bool {
+	if triggerRef == "" {
+		return true
+	}
+	checkPrev := triggerRef[0] != '#'
+	for start := 0; start < len(body); {
+		idx := strings.Index(body[start:], triggerRef)
+		if idx < 0 {
+			return false
+		}
+		absStart := start + idx
+		absEnd := absStart + len(triggerRef)
+		prevOK := !checkPrev || absStart == 0 || (!isTriggerRefIdentChar(body[absStart-1]) && body[absStart-1] != '/')
+		nextOK := absEnd == len(body) || !isTriggerRefIdentChar(body[absEnd])
+		if prevOK && nextOK {
+			return true
+		}
+		start = absStart + 1
+	}
+	return false
+}
+
 func createEurorackFailureIssueWithDeduplication(ctx context.Context, client *github.Client, destOwner, destRepo, title, triggerOwner, triggerRepo string, triggerIssueNum int, failureErr error, details string) error {
 	if client == nil {
 		return fmt.Errorf("github client is nil")
@@ -2775,7 +2804,7 @@ func createEurorackFailureIssueWithDeduplication(ctx context.Context, client *gi
 			log.Printf("An open issue %q already exists in %s/%s. Skipping creation.", title, destOwner, destRepo)
 			return nil
 		}
-		if triggerRef == "" || strings.Contains(issue.GetBody(), triggerRef) {
+		if containsTriggerRef(issue.GetBody(), triggerRef) {
 			log.Printf("An open issue %q for %s already exists in %s/%s. Skipping creation.", title, triggerRef, destOwner, destRepo)
 			return nil
 		}
