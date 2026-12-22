@@ -1,9 +1,12 @@
 package main
 
 import (
+	"context"
 	"testing"
 
 	"github.com/brotherlogic/devcontainer-manager/proto"
+	"github.com/brotherlogic/devcontainer-manager/server"
+	goproto "google.golang.org/protobuf/proto"
 )
 
 func TestProtoTypesExist(t *testing.T) {
@@ -39,4 +42,49 @@ func TestPushPromptProtoTypesExist(t *testing.T) {
 	var pushResp proto.PushPromptResponse
 
 	t.Logf("PushPrompt proto types: upReq.Model=%s, pushReq=%T, pushResp=%T", upReq.Model, &pushReq, &pushResp)
+}
+
+func TestProtoDevcontainerConfigIsEurorackListRPC(t *testing.T) {
+	cache := server.NewCache()
+	srv := server.NewServer(cache, nil)
+
+	cache.Update("eurorack-1280", &proto.DevcontainerConfig{
+		Id:         "eurorack-1280",
+		State:      proto.State_DCM_READY,
+		IsEurorack: true,
+	})
+	cache.Update("standard-1281", &proto.DevcontainerConfig{
+		Id:         "standard-1281",
+		State:      proto.State_DCM_READY,
+		IsEurorack: false,
+	})
+
+	resp, err := srv.List(context.Background(), &proto.ListRequest{})
+	if err != nil {
+		t.Fatalf("unexpected error from List RPC: %v", err)
+	}
+	if len(resp.GetConfigs()) != 2 {
+		t.Fatalf("expected 2 configs from List RPC, got %d", len(resp.GetConfigs()))
+	}
+
+	wireBytes, err := goproto.Marshal(resp)
+	if err != nil {
+		t.Fatalf("goproto.Marshal failed: %v", err)
+	}
+	var wireResp proto.ListResponse
+	if err := goproto.Unmarshal(wireBytes, &wireResp); err != nil {
+		t.Fatalf("goproto.Unmarshal failed: %v", err)
+	}
+
+	got := make(map[string]bool, len(wireResp.GetConfigs()))
+	for _, cfg := range wireResp.GetConfigs() {
+		got[cfg.GetId()] = cfg.GetIsEurorack()
+	}
+
+	if val, ok := got["eurorack-1280"]; !ok || !val {
+		t.Errorf("expected eurorack-1280 IsEurorack = true in List RPC wire response, got ok=%v val=%v", ok, val)
+	}
+	if val, ok := got["standard-1281"]; !ok || val {
+		t.Errorf("expected standard-1281 IsEurorack = false in List RPC wire response, got ok=%v val=%v", ok, val)
+	}
 }
