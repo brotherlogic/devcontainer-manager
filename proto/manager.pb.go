@@ -710,6 +710,7 @@ type DevcontainerConfig struct {
 	InitRetryCount    int32                  `protobuf:"varint,5,opt,name=init_retry_count,json=initRetryCount,proto3" json:"init_retry_count,omitempty"`
 	NextRetryTimeUnix int64                  `protobuf:"varint,6,opt,name=next_retry_time_unix,json=nextRetryTimeUnix,proto3" json:"next_retry_time_unix,omitempty"`
 	TokenUsage        *TokenUsage            `protobuf:"bytes,7,opt,name=token_usage,json=tokenUsage,proto3" json:"token_usage,omitempty"`
+	IsEurorack        bool                   `protobuf:"varint,8,opt,name=is_eurorack,json=isEurorack,proto3" json:"is_eurorack,omitempty"` // True when provisioned as an exclusive eurorack- issue container
 	unknownFields     protoimpl.UnknownFields
 	sizeCache         protoimpl.SizeCache
 }
@@ -793,6 +794,13 @@ func (x *DevcontainerConfig) GetTokenUsage() *TokenUsage {
 	return nil
 }
 
+func (x *DevcontainerConfig) GetIsEurorack() bool {
+	if x != nil {
+		return x.IsEurorack
+	}
+	return false
+}
+
 var File_proto_manager_proto protoreflect.FileDescriptor
 
 const file_proto_manager_proto_rawDesc = "" +
@@ -829,7 +837,7 @@ const file_proto_manager_proto_rawDesc = "" +
 	"TokenUsage\x12!\n" +
 	"\ftotal_tokens\x18\x01 \x01(\x03R\vtotalTokens\x121\n" +
 	"\x06status\x18\x02 \x01(\x0e2\x19.manager.ExtractionStatusR\x06status\x12%\n" +
-	"\x0efailure_reason\x18\x03 \x01(\tR\rfailureReason\"\xae\x02\n" +
+	"\x0efailure_reason\x18\x03 \x01(\tR\rfailureReason\"\xcf\x02\n" +
 	"\x12DevcontainerConfig\x12\x0e\n" +
 	"\x02id\x18\x01 \x01(\tR\x02id\x12,\n" +
 	"\arequest\x18\x02 \x01(\v2\x12.manager.UpRequestR\arequest\x12$\n" +
@@ -838,7 +846,9 @@ const file_proto_manager_proto_rawDesc = "" +
 	"\x10init_retry_count\x18\x05 \x01(\x05R\x0einitRetryCount\x12/\n" +
 	"\x14next_retry_time_unix\x18\x06 \x01(\x03R\x11nextRetryTimeUnix\x124\n" +
 	"\vtoken_usage\x18\a \x01(\v2\x13.manager.TokenUsageR\n" +
-	"tokenUsage*\x96\x01\n" +
+	"tokenUsage\x12\x1f\n" +
+	"\vis_eurorack\x18\b \x01(\bR\n" +
+	"isEurorack*\x96\x01\n" +
 	"\x05State\x12\x11\n" +
 	"\rUNKNOWN_STATE\x10\x00\x12\x10\n" +
 	"\fDCM_RECEIVED\x10\x01\x12\x10\n" +
