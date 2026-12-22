@@ -471,13 +471,15 @@ const (
 
 var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, owner, repoName string) ([]*github.Issue, error) {
 	repoPath := fmt.Sprintf("%s/%s", owner, repoName)
-	out, err := commandRunner("gh", "issue", "list", "-R", repoPath, "--state", "open", "--search", "assignee:*", "--limit", defaultIssueFetchLimit, "--json", "number,title,labels,assignees,body")
+	out, err := commandRunner("gh", "issue", "list", "-R", repoPath, "--state", "open", "--search", "assignee:*", "--limit", defaultIssueFetchLimit, "--json", "number,title,labels,assignees,body,updatedAt,state")
 	if err == nil {
 		var rawIssues []struct {
-			Number int    `json:"number"`
-			Title  string `json:"title"`
-			Body   string `json:"body"`
-			Labels []struct {
+			Number    int    `json:"number"`
+			Title     string `json:"title"`
+			Body      string `json:"body"`
+			State     string `json:"state"`
+			UpdatedAt string `json:"updatedAt"`
+			Labels    []struct {
 				Name string `json:"name"`
 			} `json:"labels"`
 			Assignees []struct {
@@ -490,6 +492,18 @@ var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, ow
 				num := raw.Number
 				title := raw.Title
 				body := raw.Body
+				state := strings.ToLower(raw.State)
+				if state == "" {
+					state = "open"
+				}
+				var updatedAt *github.Timestamp
+				if raw.UpdatedAt != "" {
+					if parsedTime, errTime := time.Parse(time.RFC3339Nano, raw.UpdatedAt); errTime == nil {
+						updatedAt = &github.Timestamp{Time: parsedTime}
+					} else {
+						log.Printf("Warning: failed to parse updatedAt %q for issue #%d in %s: %v", raw.UpdatedAt, num, repoPath, errTime)
+					}
+				}
 				var labels []*github.Label
 				for _, lbl := range raw.Labels {
 					name := lbl.Name
@@ -512,6 +526,8 @@ var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, ow
 					Number:    &num,
 					Title:     &title,
 					Body:      &body,
+					State:     &state,
+					UpdatedAt: updatedAt,
 					Labels:    labels,
 					Assignee:  assignee,
 					Assignees: assignees,
@@ -874,6 +890,7 @@ func run(ctx context.Context, cfg *config) error {
 	sem := make(chan struct{}, maxConcurrency)
 
 	validIssueContainers := make(map[string]bool)
+	openIssuesByContainerID := make(map[string]*github.Issue)
 	var stateMu sync.Mutex
 	var loopWg sync.WaitGroup
 
@@ -977,6 +994,16 @@ func run(ctx context.Context, cfg *config) error {
 					} else {
 						log.Printf("DEBUG: Successfully fetched %d issues for %s", len(issues), repo)
 						for _, issue := range issues {
+							if issue == nil || issue.GetNumber() <= 0 {
+								continue
+							}
+							issueNumber := issue.GetNumber()
+							containerID := fmt.Sprintf("%s-%d", id, issueNumber)
+
+							stateMu.Lock()
+							openIssuesByContainerID[containerID] = issue
+							stateMu.Unlock()
+
 							hasSeraphineLabel := false
 							for _, label := range issue.Labels {
 								if strings.HasPrefix(label.GetName(), "seraphine") {
@@ -991,9 +1018,6 @@ func run(ctx context.Context, cfg *config) error {
 							if len(issue.Assignees) == 0 && issue.GetAssignee() == nil {
 								continue
 							}
-
-							issueNumber := issue.GetNumber()
-							containerID := fmt.Sprintf("%s-%d", id, issueNumber)
 
 							stateMu.Lock()
 							validIssueContainers[containerID] = true
@@ -1187,9 +1211,21 @@ func run(ctx context.Context, cfg *config) error {
 				partsRepo := strings.Split(repo, "/")
 				if len(partsRepo) == 2 {
 					owner, repoName := partsRepo[0], partsRepo[1]
-					issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
-					fetchedIssues[id] = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
-					if errGet == nil {
+					var issue *github.Issue
+					if cachedIssue, ok := openIssuesByContainerID[id]; ok && cachedIssue != nil {
+						issue = cachedIssue
+						fetchedIssues[id] = fetchedIssueResult{issue: cachedIssue}
+					} else {
+						var resp *github.Response
+						var errGet error
+						issue, resp, errGet = getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
+						fetchedIssues[id] = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
+						if errGet != nil {
+							log.Printf("Warning: failed to get issue %d from %s for devpod %s: %v", issueNumber, repo, id, errGet)
+							issue = nil
+						}
+					}
+					if issue != nil {
 						runningIssues = append(runningIssues, issueContainer{
 							id:          id,
 							repo:        repo,
@@ -1198,8 +1234,6 @@ func run(ctx context.Context, cfg *config) error {
 							issueNumber: issueNumber,
 							updatedAt:   issue.GetUpdatedAt().Time,
 						})
-					} else {
-						log.Printf("Warning: failed to get issue %d from %s for devpod %s: %v", issueNumber, repo, id, errGet)
 					}
 				}
 			}
@@ -1251,14 +1285,19 @@ func run(ctx context.Context, cfg *config) error {
 
 				res, ok := fetchedIssues[id]
 				if !ok {
-					issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
-					res = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
-					fetchedIssues[id] = res
+					if cachedIssue, cached := openIssuesByContainerID[id]; cached && cachedIssue != nil {
+						res = fetchedIssueResult{issue: cachedIssue}
+						fetchedIssues[id] = res
+					} else {
+						issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
+						res = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
+						fetchedIssues[id] = res
+					}
 				}
 
 				shouldCleanup := false
 				if res.err == nil {
-					if res.issue.GetState() == "closed" {
+					if strings.EqualFold(res.issue.GetState(), "closed") {
 						shouldCleanup = true
 					} else if !globalCache.IsManual(id) {
 						hasSeraphineLabel := false
@@ -2634,6 +2673,20 @@ func getIssueWithRetry(ctx context.Context, client *github.Client, owner, repo s
 	return issue, resp, err
 }
 
+// remainingRetryBackoffWindow computes the total duration of remaining backoff sleeps.
+func remainingRetryBackoffWindow(currentBackoff, maxBackoff time.Duration, remainingRetries int) time.Duration {
+	var total time.Duration
+	b := currentBackoff
+	for r := 0; r < remainingRetries; r++ {
+		total += b
+		b *= 2
+		if b > maxBackoff {
+			b = maxBackoff
+		}
+	}
+	return total
+}
+
 func withGitHubRetry(ctx context.Context, f func() (*github.Response, error)) error {
 	backoff := 100 * time.Millisecond
 	maxBackoff := 10 * time.Second
@@ -2653,10 +2706,20 @@ func withGitHubRetry(ctx context.Context, f func() (*github.Response, error)) er
 			}
 		}
 
-		if _, ok := err.(*github.RateLimitError); ok {
+		var rateLimitErr *github.RateLimitError
+		if errors.As(err, &rateLimitErr) {
 			isRateLimit = true
+			if !rateLimitErr.Rate.Reset.Time.IsZero() {
+				resetIn := time.Until(rateLimitErr.Rate.Reset.Time)
+				retryWindow := remainingRetryBackoffWindow(backoff, maxBackoff, maxRetries-i)
+				if resetIn > retryWindow {
+					log.Printf("GitHub API rate limit exhausted (resets in %v at %s, exceeds retry window %v). Skipping retries.", resetIn.Round(time.Second), rateLimitErr.Rate.Reset.Time.Format(time.RFC3339), retryWindow)
+					return err
+				}
+			}
 		}
-		if _, ok := err.(*github.AbuseRateLimitError); ok {
+		var abuseErr *github.AbuseRateLimitError
+		if errors.As(err, &abuseErr) {
 			isRateLimit = true
 		}
 
