@@ -34,6 +34,9 @@ func TestMain(m *testing.M) {
 	commandRunner = func(name string, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("commandRunner not mocked in test: %s %v", name, args)
 	}
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		return nil, fmt.Errorf("commandRunnerWithEnv not mocked in test: %s %v", name, args)
+	}
 	os.Exit(m.Run())
 }
 
@@ -44,6 +47,9 @@ func TestDefaultTestIsolation_NoLiveGitHubOrExternalCommands(t *testing.T) {
 	}
 	if _, err := commandRunner("gh", "issue", "create", "--title", "should-not-run"); err == nil {
 		t.Fatalf("expected default test commandRunner to return an error")
+	}
+	if _, err := commandRunnerWithEnv([]string{"FOO=bar"}, "gh", "issue", "create", "--title", "should-not-run"); err == nil {
+		t.Fatalf("expected default test commandRunnerWithEnv to return an error")
 	}
 }
 
@@ -1011,8 +1017,16 @@ func TestRun_ScanAndLaunchIssueContainer_Failure(t *testing.T) {
 	// Mock agy command slug derivation
 
 	// Setup GitHub API mock responses
+	reportPostDone := make(chan struct{})
+	var reportOnce sync.Once
 	mux.HandleFunc("/repos/test-owner/test-repo/issues", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprint(w, `{"number": 99}`)
+			reportOnce.Do(func() { close(reportPostDone) })
+			return
+		}
 		w.WriteHeader(http.StatusOK)
 		fmt.Fprint(w, `[
 			{
@@ -1082,6 +1096,13 @@ func TestRun_ScanAndLaunchIssueContainer_Failure(t *testing.T) {
 	err = run(context.Background(), cfg)
 	if err != nil {
 		t.Fatalf("unexpected error: %v", err)
+	}
+
+	// Wait for the background reportStartupFailure goroutine to finish before deferred mock restores run.
+	select {
+	case <-reportPostDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reportStartupFailure")
 	}
 
 	// Verify label transitions
@@ -2608,20 +2629,26 @@ func TestProcessManualUpRequest_FailureTriggersReportStartupFailure(t *testing.T
 	}
 
 	// Capture GitHub API requests
+	var mu sync.Mutex
 	var createCalled bool
 	var capturedBody string
+	postDone := make(chan struct{})
+	var closeOnce sync.Once
 	mux.HandleFunc("/repos/test-owner/test-repo/issues", func(w http.ResponseWriter, r *http.Request) {
 		w.Header().Set("Content-Type", "application/json")
 		if r.Method == http.MethodPost {
-			createCalled = true
 			var reqBody struct {
 				Title string `json:"title"`
 				Body  string `json:"body"`
 			}
 			json.NewDecoder(r.Body).Decode(&reqBody)
+			mu.Lock()
+			createCalled = true
 			capturedBody = reqBody.Body
+			mu.Unlock()
 			w.WriteHeader(http.StatusCreated)
 			fmt.Fprint(w, `{"number": 100}`)
+			closeOnce.Do(func() { close(postDone) })
 			return
 		}
 		// List issues
@@ -2652,20 +2679,30 @@ func TestProcessManualUpRequest_FailureTriggersReportStartupFailure(t *testing.T
 
 	processManualUpRequest(context.Background(), manualConfig, &wg, &config{}, sem)
 	wg.Wait()
-	time.Sleep(100 * time.Millisecond)
+
+	select {
+	case <-postDone:
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for reportStartupFailure to POST issue")
+	}
+
+	mu.Lock()
+	gotCreateCalled := createCalled
+	gotBody := capturedBody
+	mu.Unlock()
 
 	// Verify GitHub issue creation was triggered with correct content
-	if !createCalled {
+	if !gotCreateCalled {
 		t.Error("expected reportStartupFailure to be triggered and create a GitHub issue, but it was not")
 	}
-	if !strings.Contains(capturedBody, "failed to start container: port conflict") {
-		t.Errorf("expected issue body to contain startup log/error, got %q", capturedBody)
+	if !strings.Contains(gotBody, "failed to start container: port conflict") {
+		t.Errorf("expected issue body to contain startup log/error, got %q", gotBody)
 	}
-	if !strings.Contains(capturedBody, "* **Branch:** `my-manual-branch`") {
-		t.Errorf("expected issue body to contain branch, got %q", capturedBody)
+	if !strings.Contains(gotBody, "* **Branch:** `my-manual-branch`") {
+		t.Errorf("expected issue body to contain branch, got %q", gotBody)
 	}
-	if !strings.Contains(capturedBody, "* **Original Issue:** #123") {
-		t.Errorf("expected issue body to contain original issue number, got %q", capturedBody)
+	if !strings.Contains(gotBody, "* **Original Issue:** #123") {
+		t.Errorf("expected issue body to contain original issue number, got %q", gotBody)
 	}
 }
 
@@ -6494,4 +6531,750 @@ func TestNotifyPeerContainers_ActivePeer_RetriesTransientErrors(t *testing.T) {
 			t.Errorf("expected repo-102 NOT to be notified after context cancellation")
 		}
 	})
+}
+
+func TestParseFlags_EurorackDefaultsAndEnvFallbacks(t *testing.T) {
+	t.Run("defaults when env unset", func(t *testing.T) {
+		t.Setenv("HASS_URL", "")
+		t.Setenv("HASS_TOKEN", "")
+		t.Setenv("EURORACK_SWITCH_ENTITY", "")
+		t.Setenv("EURORACK_MIDI_DEVICE", "")
+		t.Setenv("EURORACK_AUDIO_DEVICE", "")
+
+		cfg, err := parseFlags([]string{})
+		if err != nil {
+			t.Fatalf("unexpected error parsing flags: %v", err)
+		}
+		if cfg.hassURL != "" {
+			t.Errorf("expected hassURL empty, got %q", cfg.hassURL)
+		}
+		if cfg.hassToken != "" {
+			t.Errorf("expected hassToken empty, got %q", cfg.hassToken)
+		}
+		if cfg.eurorackSwitchEntity != "" {
+			t.Errorf("expected eurorackSwitchEntity empty, got %q", cfg.eurorackSwitchEntity)
+		}
+		if cfg.eurorackMIDIDevice != "" {
+			t.Errorf("expected eurorackMIDIDevice empty, got %q", cfg.eurorackMIDIDevice)
+		}
+		if cfg.eurorackAudioDevice != "" {
+			t.Errorf("expected eurorackAudioDevice empty, got %q", cfg.eurorackAudioDevice)
+		}
+		if cfg.eurorackMIDITimeout != 60*time.Second {
+			t.Errorf("expected eurorackMIDITimeout 60s, got %v", cfg.eurorackMIDITimeout)
+		}
+	})
+
+	t.Run("env fallbacks populate config", func(t *testing.T) {
+		t.Setenv("HASS_URL", "http://hass.local:8123")
+		t.Setenv("HASS_TOKEN", "env-secret-token")
+		t.Setenv("EURORACK_SWITCH_ENTITY", "switch.eurorack_env")
+		t.Setenv("EURORACK_MIDI_DEVICE", "MIDI Thing")
+		t.Setenv("EURORACK_AUDIO_DEVICE", "Focusrite")
+
+		cfg, err := parseFlags([]string{})
+		if err != nil {
+			t.Fatalf("unexpected error parsing flags: %v", err)
+		}
+		if cfg.hassURL != "http://hass.local:8123" {
+			t.Errorf("expected hassURL from env, got %q", cfg.hassURL)
+		}
+		if cfg.hassToken != "env-secret-token" {
+			t.Errorf("expected hassToken from env, got %q", cfg.hassToken)
+		}
+		if cfg.eurorackSwitchEntity != "switch.eurorack_env" {
+			t.Errorf("expected eurorackSwitchEntity from env, got %q", cfg.eurorackSwitchEntity)
+		}
+		if cfg.eurorackMIDIDevice != "MIDI Thing" {
+			t.Errorf("expected eurorackMIDIDevice from env, got %q", cfg.eurorackMIDIDevice)
+		}
+		if cfg.eurorackAudioDevice != "Focusrite" {
+			t.Errorf("expected eurorackAudioDevice from env, got %q", cfg.eurorackAudioDevice)
+		}
+		if cfg.eurorackMIDITimeout != 60*time.Second {
+			t.Errorf("expected default eurorackMIDITimeout 60s, got %v", cfg.eurorackMIDITimeout)
+		}
+	})
+
+	t.Run("explicit flags override env", func(t *testing.T) {
+		t.Setenv("HASS_URL", "http://env.local:8123")
+		t.Setenv("HASS_TOKEN", "env-token")
+		t.Setenv("EURORACK_SWITCH_ENTITY", "switch.env")
+		t.Setenv("EURORACK_MIDI_DEVICE", "env-midi")
+		t.Setenv("EURORACK_AUDIO_DEVICE", "env-audio")
+
+		cfg, err := parseFlags([]string{
+			"-hass_url", "http://flag.local:8123",
+			"-hass_token", "flag-token",
+			"-eurorack_switch_entity", "switch.flag",
+			"-eurorack_midi_device", "flag-midi",
+			"-eurorack_audio_device", "flag-audio",
+			"-eurorack_midi_timeout", "45s",
+		})
+		if err != nil {
+			t.Fatalf("unexpected error parsing flags: %v", err)
+		}
+		if cfg.hassURL != "http://flag.local:8123" {
+			t.Errorf("expected hassURL from flag, got %q", cfg.hassURL)
+		}
+		if cfg.hassToken != "flag-token" {
+			t.Errorf("expected hassToken from flag, got %q", cfg.hassToken)
+		}
+		if cfg.eurorackSwitchEntity != "switch.flag" {
+			t.Errorf("expected eurorackSwitchEntity from flag, got %q", cfg.eurorackSwitchEntity)
+		}
+		if cfg.eurorackMIDIDevice != "flag-midi" {
+			t.Errorf("expected eurorackMIDIDevice from flag, got %q", cfg.eurorackMIDIDevice)
+		}
+		if cfg.eurorackAudioDevice != "flag-audio" {
+			t.Errorf("expected eurorackAudioDevice from flag, got %q", cfg.eurorackAudioDevice)
+		}
+		if cfg.eurorackMIDITimeout != 45*time.Second {
+			t.Errorf("expected eurorackMIDITimeout 45s, got %v", cfg.eurorackMIDITimeout)
+		}
+	})
+
+	t.Run("invalid eurorack_midi_timeout returns error", func(t *testing.T) {
+		if _, err := parseFlags([]string{"-eurorack_midi_timeout", "invalid"}); err == nil {
+			t.Error("expected error parsing invalid eurorack_midi_timeout, got nil")
+		}
+	})
+}
+
+func TestEurorackLabelAndPromptHelpers(t *testing.T) {
+	makeIssue := func(labels ...string) *github.Issue {
+		var ghLabels []*github.Label
+		for _, l := range labels {
+			name := l
+			ghLabels = append(ghLabels, &github.Label{Name: &name})
+		}
+		return &github.Issue{Labels: ghLabels}
+	}
+
+	cases := []struct {
+		name          string
+		issue         *github.Issue
+		wantEurorack  bool
+		wantSeraphine bool
+		checkExact    string
+		wantExact     bool
+		checkPrefix   string
+		wantPrefix    bool
+	}{
+		{
+			name:          "nil issue",
+			issue:         nil,
+			wantEurorack:  false,
+			wantSeraphine: false,
+			checkExact:    "container-failed",
+			wantExact:     false,
+			checkPrefix:   "eurorack-",
+			wantPrefix:    false,
+		},
+		{
+			name:          "empty labels",
+			issue:         makeIssue(),
+			wantEurorack:  false,
+			wantSeraphine: false,
+			checkExact:    "container-failed",
+			wantExact:     false,
+			checkPrefix:   "seraphine",
+			wantPrefix:    false,
+		},
+		{
+			name:          "eurorack-test only",
+			issue:         makeIssue("eurorack-test"),
+			wantEurorack:  true,
+			wantSeraphine: false,
+			checkExact:    "eurorack-test",
+			wantExact:     true,
+			checkPrefix:   "eurorack-",
+			wantPrefix:    true,
+		},
+		{
+			name:          "eurorack without hyphen",
+			issue:         makeIssue("eurorack"),
+			wantEurorack:  false,
+			wantSeraphine: false,
+			checkExact:    "eurorack",
+			wantExact:     true,
+			checkPrefix:   "eurorack-",
+			wantPrefix:    false,
+		},
+		{
+			name:          "seraphine exact",
+			issue:         makeIssue("seraphine"),
+			wantEurorack:  false,
+			wantSeraphine: true,
+			checkExact:    "seraphine",
+			wantExact:     true,
+			checkPrefix:   "seraphine",
+			wantPrefix:    true,
+		},
+		{
+			name:          "seraphine-ready-to-implement",
+			issue:         makeIssue("seraphine-ready-to-implement"),
+			wantEurorack:  false,
+			wantSeraphine: true,
+			checkExact:    "seraphine",
+			wantExact:     false,
+			checkPrefix:   "seraphine",
+			wantPrefix:    true,
+		},
+		{
+			name:          "both eurorack-morph and seraphine-ready-to-implement",
+			issue:         makeIssue("eurorack-morph", "seraphine-ready-to-implement"),
+			wantEurorack:  true,
+			wantSeraphine: true,
+			checkExact:    "eurorack-morph",
+			wantExact:     true,
+			checkPrefix:   "eurorack-",
+			wantPrefix:    true,
+		},
+		{
+			name:          "hasLabel exact match rejects suffix",
+			issue:         makeIssue("container-failed-extra"),
+			wantEurorack:  false,
+			wantSeraphine: false,
+			checkExact:    "container-failed",
+			wantExact:     false,
+			checkPrefix:   "container-failed",
+			wantPrefix:    true,
+		},
+		{
+			name:          "hasLabel exact match accepts container-failed",
+			issue:         makeIssue("container-failed"),
+			wantEurorack:  false,
+			wantSeraphine: false,
+			checkExact:    "container-failed",
+			wantExact:     true,
+			checkPrefix:   "container-",
+			wantPrefix:    true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := isEurorackIssue(tc.issue); got != tc.wantEurorack {
+				t.Errorf("isEurorackIssue = %v, want %v", got, tc.wantEurorack)
+			}
+			if got := isSeraphineIssue(tc.issue); got != tc.wantSeraphine {
+				t.Errorf("isSeraphineIssue = %v, want %v", got, tc.wantSeraphine)
+			}
+			if got := hasLabel(tc.issue, tc.checkExact); got != tc.wantExact {
+				t.Errorf("hasLabel(%q) = %v, want %v", tc.checkExact, got, tc.wantExact)
+			}
+			if got := hasLabelPrefix(tc.issue, tc.checkPrefix); got != tc.wantPrefix {
+				t.Errorf("hasLabelPrefix(%q) = %v, want %v", tc.checkPrefix, got, tc.wantPrefix)
+			}
+		})
+	}
+
+	wantPrompt := agyInteractivePrefix + ` "Take a look at the status of issue #42 - if the label matches any of the workflows in the brotherlogic/eurorack project's .agent/workflows list then you should follow that workflow. Otherwise just suggest a path forward for the issue - do not undertake any implementation work"`
+	if got := eurorackStartupCommand(42); got != wantPrompt {
+		t.Errorf("eurorackStartupCommand(42) =\n%q\nwant\n%q", got, wantPrompt)
+	}
+}
+
+func TestRunDevpodCommandWithEnv_HookAndSerialization(t *testing.T) {
+	origRunner := commandRunner
+	origRunnerWithEnv := commandRunnerWithEnv
+	defer func() {
+		commandRunner = origRunner
+		commandRunnerWithEnv = origRunnerWithEnv
+	}()
+
+	var capturedEnv []string
+	var capturedName string
+	var capturedArgs []string
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		capturedEnv = append([]string(nil), extraEnv...)
+		capturedName = name
+		capturedArgs = append([]string(nil), args...)
+		return []byte("env-ok"), nil
+	}
+
+	out, err := runDevpodCommandWithEnv([]string{"PATH=/tmp/wrap:/usr/bin", "FOO=bar"}, devpodExe, "up", "repo")
+	if err != nil {
+		t.Fatalf("unexpected error: %v", err)
+	}
+	if string(out) != "env-ok" {
+		t.Errorf("expected output 'env-ok', got %q", string(out))
+	}
+	if capturedName != devpodExe {
+		t.Errorf("expected name %q, got %q", devpodExe, capturedName)
+	}
+	if len(capturedArgs) != 2 || capturedArgs[0] != "up" || capturedArgs[1] != "repo" {
+		t.Errorf("unexpected args: %v", capturedArgs)
+	}
+	if len(capturedEnv) != 2 || capturedEnv[0] != "PATH=/tmp/wrap:/usr/bin" || capturedEnv[1] != "FOO=bar" {
+		t.Errorf("unexpected extraEnv: %v", capturedEnv)
+	}
+
+	var activeInvocations int32
+	var maxActiveInvocations int32
+	recordActive := func(name string) func() {
+		if !isDevpodCommand(name) {
+			return func() {}
+		}
+		current := atomic.AddInt32(&activeInvocations, 1)
+		for {
+			max := atomic.LoadInt32(&maxActiveInvocations)
+			if current <= max || atomic.CompareAndSwapInt32(&maxActiveInvocations, max, current) {
+				break
+			}
+		}
+		time.Sleep(10 * time.Millisecond)
+		return func() { atomic.AddInt32(&activeInvocations, -1) }
+	}
+
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		done := recordActive(name)
+		defer done()
+		return []byte("ok"), nil
+	}
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		done := recordActive(name)
+		defer done()
+		return []byte("ok"), nil
+	}
+
+	var wg sync.WaitGroup
+	for i := 0; i < 10; i++ {
+		wg.Add(1)
+		go func(id int) {
+			defer wg.Done()
+			if id%2 == 0 {
+				_, _ = runDevpodCommandWithEnv([]string{"PATH=/tmp/wrap"}, devpodExe, "up", fmt.Sprintf("id-%d", id))
+			} else {
+				_, _ = runDevpodCommand(devpodExe, "list")
+			}
+		}(i)
+	}
+	wg.Wait()
+
+	if maxActiveInvocations != 1 {
+		t.Errorf("expected max active devpod invocations to be 1 (serialized), got %d", maxActiveInvocations)
+	}
+}
+
+func TestDefaultCommandRunnerWithEnv_PreservesGlobalPath(t *testing.T) {
+	origPath := os.Getenv("PATH")
+	extraEnv := []string{
+		"PATH=/custom/eurorack/wrapper:" + origPath,
+		"EURORACK_TEST_VAR=hello",
+	}
+
+	out, err := defaultCommandRunnerWithEnv(extraEnv, "sh", "-c", `printf "%s|%s" "$PATH" "$EURORACK_TEST_VAR"`)
+	if err != nil {
+		t.Fatalf("unexpected error running sh: %v (output: %s)", err, string(out))
+	}
+	got := string(out)
+	if !strings.HasPrefix(got, "/custom/eurorack/wrapper:") {
+		t.Errorf("expected subprocess PATH to start with '/custom/eurorack/wrapper:', got %q", got)
+	}
+	if !strings.HasSuffix(got, "|hello") {
+		t.Errorf("expected subprocess output to end with '|hello', got %q", got)
+	}
+	if afterPath := os.Getenv("PATH"); afterPath != origPath {
+		t.Errorf("expected global PATH to remain %q, got %q", origPath, afterPath)
+	}
+}
+
+func TestListAllOpenIssuesProvider_GHAndFallback(t *testing.T) {
+	t.Run("gh called without assignee search and parses unassigned issue", func(t *testing.T) {
+		origRunner := commandRunner
+		defer func() { commandRunner = origRunner }()
+
+		var capturedName string
+		var capturedArgs []string
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			capturedName = name
+			capturedArgs = append([]string(nil), args...)
+			return []byte(`[
+				{
+					"number": 501,
+					"title": "Eurorack Power-On Failed",
+					"body": "unassigned failure body",
+					"labels": [{"name": "seraphine-bug"}],
+					"assignees": []
+				}
+			]`), nil
+		}
+
+		issues, err := listAllOpenIssuesProvider(context.Background(), nil, "brotherlogic", "eurorack")
+		if err != nil {
+			t.Fatalf("listAllOpenIssuesProvider failed: %v", err)
+		}
+		if capturedName != "gh" {
+			t.Fatalf("expected command 'gh', got %q", capturedName)
+		}
+		expectedArgs := []string{"issue", "list", "-R", "brotherlogic/eurorack", "--state", "open", "--limit", "300", "--json", "number,title,labels,assignees,body"}
+		if len(capturedArgs) != len(expectedArgs) {
+			t.Fatalf("expected args %v, got %v", expectedArgs, capturedArgs)
+		}
+		for i, want := range expectedArgs {
+			if capturedArgs[i] != want {
+				t.Errorf("arg %d: expected %q, got %q", i, want, capturedArgs[i])
+			}
+			if capturedArgs[i] == "--search" || strings.Contains(capturedArgs[i], "assignee:") {
+				t.Errorf("unexpected assignee search filter in args: %v", capturedArgs)
+			}
+		}
+		if len(issues) != 1 {
+			t.Fatalf("expected 1 issue, got %d", len(issues))
+		}
+		if issues[0].GetNumber() != 501 {
+			t.Errorf("expected issue number 501, got %d", issues[0].GetNumber())
+		}
+		if issues[0].GetTitle() != "Eurorack Power-On Failed" {
+			t.Errorf("expected title 'Eurorack Power-On Failed', got %q", issues[0].GetTitle())
+		}
+		if issues[0].GetBody() != "unassigned failure body" {
+			t.Errorf("expected body 'unassigned failure body', got %q", issues[0].GetBody())
+		}
+		if len(issues[0].Labels) != 1 || issues[0].Labels[0].GetName() != "seraphine-bug" {
+			t.Errorf("expected label 'seraphine-bug', got %+v", issues[0].Labels)
+		}
+		if len(issues[0].Assignees) != 0 {
+			t.Errorf("expected unassigned issue, got assignees %+v", issues[0].Assignees)
+		}
+	})
+
+	t.Run("API fallback omits assignee filter", func(t *testing.T) {
+		origRunner := commandRunner
+		defer func() { commandRunner = origRunner }()
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("gh failed")
+		}
+
+		mux := http.NewServeMux()
+		srv := httptest.NewServer(mux)
+		defer srv.Close()
+
+		client := github.NewClient(nil)
+		u, _ := url.Parse(srv.URL + "/")
+		client.BaseURL = u
+		client.UploadURL = u
+
+		var capturedState, capturedAssignee, capturedPerPage string
+		mux.HandleFunc("/repos/brotherlogic/eurorack/issues", func(w http.ResponseWriter, r *http.Request) {
+			capturedState = r.URL.Query().Get("state")
+			capturedAssignee = r.URL.Query().Get("assignee")
+			capturedPerPage = r.URL.Query().Get("per_page")
+			w.Header().Set("Content-Type", "application/json")
+			fmt.Fprint(w, `[{"number": 502, "title": "Unassigned API Issue", "body": "details"}]`)
+		})
+
+		issues, err := listAllOpenIssuesProvider(context.Background(), client, "brotherlogic", "eurorack")
+		if err != nil {
+			t.Fatalf("expected no error from fallback, got %v", err)
+		}
+		if capturedState != "open" {
+			t.Errorf("expected state 'open', got %q", capturedState)
+		}
+		if capturedAssignee != "" {
+			t.Errorf("expected empty assignee query param, got %q", capturedAssignee)
+		}
+		if capturedPerPage != "100" {
+			t.Errorf("expected per_page '100', got %q", capturedPerPage)
+		}
+		if len(issues) != 1 || issues[0].GetNumber() != 502 {
+			t.Fatalf("expected issue 502, got %+v", issues)
+		}
+	})
+
+	t.Run("gh failure with nil client returns error", func(t *testing.T) {
+		origRunner := commandRunner
+		defer func() { commandRunner = origRunner }()
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			return nil, fmt.Errorf("gh unavailable")
+		}
+
+		if _, err := listAllOpenIssuesProvider(context.Background(), nil, "brotherlogic", "eurorack"); err == nil {
+			t.Fatal("expected error when gh fails and client is nil")
+		}
+	})
+}
+
+func TestReportEurorackFailure_PowerOn_CreateAndDeduplicateUnassigned(t *testing.T) {
+	origListAll := listAllOpenIssuesProvider
+	origListOpen := listOpenIssuesProvider
+	defer func() {
+		listAllOpenIssuesProvider = origListAll
+		listOpenIssuesProvider = origListOpen
+	}()
+
+	listOpenIssuesProvider = func(ctx context.Context, client *github.Client, owner, repoName string) ([]*github.Issue, error) {
+		t.Errorf("expected listOpenIssuesProvider NOT to be called, got %s/%s", owner, repoName)
+		return nil, fmt.Errorf("should not be called")
+	}
+
+	var mu sync.Mutex
+	var openIssues []map[string]interface{}
+	var created []*github.IssueRequest
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/repos/brotherlogic/eurorack/issues", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(openIssues)
+			return
+		}
+		if r.Method == http.MethodPost {
+			var req github.IssueRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("failed to decode issue request: %v", err)
+			}
+			created = append(created, &req)
+			openIssues = append(openIssues, map[string]interface{}{
+				"number":    len(created),
+				"title":     req.GetTitle(),
+				"body":      req.GetBody(),
+				"assignees": []interface{}{},
+			})
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"number": %d}`, len(created))
+			return
+		}
+	})
+
+	client := github.NewClient(nil)
+	u, _ := url.Parse(srv.URL + "/")
+	client.BaseURL = u
+	client.UploadURL = u
+
+	listAllOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repoName string) ([]*github.Issue, error) {
+		issues, _, err := cl.Issues.ListByRepo(ctx, owner, repoName, &github.IssueListByRepoOptions{State: "open"})
+		return issues, err
+	}
+
+	// 1. First power-on failure creates an issue in brotherlogic/eurorack.
+	reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 77, errors.New("HA 503"), "MIDI wait skipped")
+
+	mu.Lock()
+	if len(created) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 created issue, got %d", len(created))
+	}
+	first := created[0]
+	mu.Unlock()
+
+	if first.GetTitle() != "Eurorack Power-On Failed" {
+		t.Errorf("expected title 'Eurorack Power-On Failed', got %q", first.GetTitle())
+	}
+	if first.Labels == nil || len(*first.Labels) != 1 || (*first.Labels)[0] != "seraphine-bug" {
+		t.Errorf("expected labels ['seraphine-bug'], got %v", first.Labels)
+	}
+	body := first.GetBody()
+	for _, want := range []string{"brotherlogic/synth#77", "Power-On / USB MIDI Readiness", "HA 503", "MIDI wait skipped"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q, got:\n%s", want, body)
+		}
+	}
+
+	// 2. Second failure for the same triggering issue deduplicates against the unassigned open issue.
+	reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 77, errors.New("HA 503 retry"), "still failing")
+	mu.Lock()
+	if len(created) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected duplicate power-on failure to be skipped, got %d created issues", len(created))
+	}
+	mu.Unlock()
+
+	// 3. Failure for a different triggering issue creates a new issue.
+	reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 88, errors.New("MIDI timeout"), "no output port")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(created) != 2 {
+		t.Fatalf("expected 2 created issues for distinct triggering issue #88, got %d", len(created))
+	}
+	if !strings.Contains(created[1].GetBody(), "brotherlogic/synth#88") {
+		t.Errorf("expected second issue body to contain 'brotherlogic/synth#88', got:\n%s", created[1].GetBody())
+	}
+}
+
+func TestReportEurorackFailure_PowerOff_CreateAndDeduplicate(t *testing.T) {
+	origListAll := listAllOpenIssuesProvider
+	defer func() { listAllOpenIssuesProvider = origListAll }()
+
+	var mu sync.Mutex
+	var openIssues []map[string]interface{}
+	var created []*github.IssueRequest
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	defer srv.Close()
+
+	mux.HandleFunc("/repos/brotherlogic/eurorack/issues", func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		mu.Lock()
+		defer mu.Unlock()
+		if r.Method == http.MethodGet {
+			_ = json.NewEncoder(w).Encode(openIssues)
+			return
+		}
+		if r.Method == http.MethodPost {
+			var req github.IssueRequest
+			if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+				t.Errorf("failed to decode issue request: %v", err)
+			}
+			created = append(created, &req)
+			openIssues = append(openIssues, map[string]interface{}{
+				"number":    len(created),
+				"title":     req.GetTitle(),
+				"body":      req.GetBody(),
+				"assignees": []interface{}{},
+			})
+			w.WriteHeader(http.StatusCreated)
+			fmt.Fprintf(w, `{"number": %d}`, len(created))
+			return
+		}
+	})
+
+	client := github.NewClient(nil)
+	u, _ := url.Parse(srv.URL + "/")
+	client.BaseURL = u
+	client.UploadURL = u
+
+	listAllOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repoName string) ([]*github.Issue, error) {
+		issues, _, err := cl.Issues.ListByRepo(ctx, owner, repoName, &github.IssueListByRepoOptions{State: "open"})
+		return issues, err
+	}
+
+	reportEurorackFailure(context.Background(), client, "Eurorack Power-Off Failed", "brotherlogic", "synth", 77, errors.New("HA timeout"), "switch.eurorack failed")
+
+	mu.Lock()
+	if len(created) != 1 {
+		mu.Unlock()
+		t.Fatalf("expected 1 created issue, got %d", len(created))
+	}
+	first := created[0]
+	mu.Unlock()
+
+	if first.GetTitle() != "Eurorack Power-Off Failed" {
+		t.Errorf("expected title 'Eurorack Power-Off Failed', got %q", first.GetTitle())
+	}
+	if first.Labels == nil || len(*first.Labels) != 1 || (*first.Labels)[0] != "seraphine-bug" {
+		t.Errorf("expected labels ['seraphine-bug'], got %v", first.Labels)
+	}
+	body := first.GetBody()
+	for _, want := range []string{"synth-77", "brotherlogic/synth#77", "HA timeout", "switch.eurorack failed"} {
+		if !strings.Contains(body, want) {
+			t.Errorf("expected body to contain %q, got:\n%s", want, body)
+		}
+	}
+	if !strings.Contains(strings.ToLower(body), "still be powered on") {
+		t.Errorf("expected body to warn that the rack may still be powered on, got:\n%s", body)
+	}
+
+	// Second call for a different triggering issue number deduplicates by title alone.
+	reportEurorackFailure(context.Background(), client, "Eurorack Power-Off Failed", "brotherlogic", "synth", 99, errors.New("HA timeout again"), "switch.eurorack still failing")
+	mu.Lock()
+	defer mu.Unlock()
+	if len(created) != 1 {
+		t.Fatalf("expected power-off failure to deduplicate by title, got %d created issues", len(created))
+	}
+}
+
+func TestReportEurorackFailure_FallbackOn403And404(t *testing.T) {
+	// nil client should return safely without panicking.
+	reportEurorackFailure(context.Background(), nil, "Eurorack Power-On Failed", "brotherlogic", "synth", 1, errors.New("err"), "details")
+
+	for _, statusCode := range []int{http.StatusForbidden, http.StatusNotFound} {
+		t.Run(fmt.Sprintf("HTTP_%d", statusCode), func(t *testing.T) {
+			origListAll := listAllOpenIssuesProvider
+			defer func() { listAllOpenIssuesProvider = origListAll }()
+
+			var mu sync.Mutex
+			var primaryListCalled, primaryCreateCalled bool
+			var fallbackListCalled, fallbackCreateCalled bool
+			var fallbackOpenIssues []map[string]interface{}
+			var fallbackCreated []*github.IssueRequest
+
+			mux := http.NewServeMux()
+			srv := httptest.NewServer(mux)
+			defer srv.Close()
+
+			mux.HandleFunc("/repos/brotherlogic/eurorack/issues", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodPost {
+					primaryCreateCalled = true
+					w.WriteHeader(statusCode)
+					fmt.Fprintf(w, `{"message": "error %d"}`, statusCode)
+					return
+				}
+				primaryListCalled = true
+				fmt.Fprint(w, `[]`)
+			})
+
+			mux.HandleFunc("/repos/brotherlogic/devcontainer-manager/issues", func(w http.ResponseWriter, r *http.Request) {
+				w.Header().Set("Content-Type", "application/json")
+				mu.Lock()
+				defer mu.Unlock()
+				if r.Method == http.MethodPost {
+					fallbackCreateCalled = true
+					var req github.IssueRequest
+					_ = json.NewDecoder(r.Body).Decode(&req)
+					fallbackCreated = append(fallbackCreated, &req)
+					fallbackOpenIssues = append(fallbackOpenIssues, map[string]interface{}{
+						"number":    len(fallbackCreated),
+						"title":     req.GetTitle(),
+						"body":      req.GetBody(),
+						"assignees": []interface{}{},
+					})
+					w.WriteHeader(http.StatusCreated)
+					fmt.Fprintf(w, `{"number": %d}`, len(fallbackCreated))
+					return
+				}
+				fallbackListCalled = true
+				_ = json.NewEncoder(w).Encode(fallbackOpenIssues)
+			})
+
+			client := github.NewClient(nil)
+			u, _ := url.Parse(srv.URL + "/")
+			client.BaseURL = u
+			client.UploadURL = u
+
+			listAllOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repoName string) ([]*github.Issue, error) {
+				issues, _, err := cl.Issues.ListByRepo(ctx, owner, repoName, &github.IssueListByRepoOptions{State: "open"})
+				return issues, err
+			}
+
+			reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 55, errors.New("HA error"), "details")
+
+			mu.Lock()
+			if !primaryListCalled || !primaryCreateCalled {
+				mu.Unlock()
+				t.Errorf("expected primary repo list (%v) and create (%v) to be called", primaryListCalled, primaryCreateCalled)
+			} else if !fallbackListCalled || !fallbackCreateCalled {
+				mu.Unlock()
+				t.Errorf("expected fallback repo list (%v) and create (%v) to be called", fallbackListCalled, fallbackCreateCalled)
+			} else if len(fallbackCreated) != 1 {
+				mu.Unlock()
+				t.Fatalf("expected 1 fallback issue created, got %d", len(fallbackCreated))
+			} else {
+				req := fallbackCreated[0]
+				mu.Unlock()
+				if req.Labels == nil || len(*req.Labels) != 1 || (*req.Labels)[0] != "seraphine-bug" {
+					t.Errorf("expected fallback label ['seraphine-bug'], got %v", req.Labels)
+				}
+			}
+
+			// Second call should deduplicate against the unassigned fallback issue.
+			reportEurorackFailure(context.Background(), client, "Eurorack Power-On Failed", "brotherlogic", "synth", 55, errors.New("HA error"), "details")
+			mu.Lock()
+			defer mu.Unlock()
+			if len(fallbackCreated) != 1 {
+				t.Errorf("expected fallback deduplication to keep 1 created issue, got %d", len(fallbackCreated))
+			}
+		})
+	}
 }
