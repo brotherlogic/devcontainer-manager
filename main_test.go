@@ -34,6 +34,9 @@ func TestMain(m *testing.M) {
 	commandRunner = func(name string, args ...string) ([]byte, error) {
 		return nil, fmt.Errorf("commandRunner not mocked in test: %s %v", name, args)
 	}
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		return time.Time{}, fmt.Errorf("fetchRepoPushedAtProvider not mocked in test: %s", repo)
+	}
 	os.Exit(m.Run())
 }
 
@@ -44,6 +47,9 @@ func TestDefaultTestIsolation_NoLiveGitHubOrExternalCommands(t *testing.T) {
 	}
 	if _, err := commandRunner("gh", "issue", "create", "--title", "should-not-run"); err == nil {
 		t.Fatalf("expected default test commandRunner to return an error")
+	}
+	if ts, err := fetchRepoPushedAtProvider("owner/repo"); !ts.IsZero() || err == nil {
+		t.Fatalf("expected default test fetchRepoPushedAtProvider to return (zero time, error), got (%v, %v)", ts, err)
 	}
 }
 
