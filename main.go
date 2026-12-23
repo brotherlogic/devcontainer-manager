@@ -30,6 +30,7 @@ import (
 	"github.com/google/go-github/v50/github"
 	"golang.org/x/oauth2"
 	"google.golang.org/grpc"
+	pb "google.golang.org/protobuf/proto"
 )
 
 func getGHClient() (*github.Client, error) {
@@ -162,9 +163,9 @@ func markCacheContainerEurorack(containerID string) {
 	if existing.GetIsEurorack() {
 		return
 	}
-	cp := *existing
+	cp := pb.Clone(existing).(*proto.DevcontainerConfig)
 	cp.IsEurorack = true
-	globalCache.Update(containerID, &cp)
+	globalCache.Update(containerID, cp)
 }
 
 func prepareEurorackDevpodEnv() ([]string, func(), error) {
