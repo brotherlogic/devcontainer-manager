@@ -24,6 +24,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/brotherlogic/devcontainer-manager/internal/eurorack"
 	"github.com/brotherlogic/devcontainer-manager/proto"
 	"github.com/brotherlogic/devcontainer-manager/server"
 	"github.com/google/go-github/v50/github"
@@ -126,6 +127,74 @@ var commandRunner = func(name string, args ...string) ([]byte, error) {
 }
 
 var commandRunnerWithEnv = defaultCommandRunnerWithEnv
+
+var (
+	eurorackPowerControllerProvider = func(cfg *config) eurorack.PowerController {
+		return eurorack.NewHASSClient(eurorack.HASSConfig{
+			BaseURL:  cfg.hassURL,
+			Token:    cfg.hassToken,
+			EntityID: cfg.eurorackSwitchEntity,
+		})
+	}
+	eurorackHardwareProbeProvider = func(cfg *config) eurorack.HardwareProbe {
+		return &eurorack.ALSAProbe{
+			MIDIDeviceFilter:  cfg.eurorackMIDIDevice,
+			AudioDeviceFilter: cfg.eurorackAudioDevice,
+			Timeout:           cfg.eurorackMIDITimeout,
+		}
+	}
+	eurorackManagerProvider = func() *eurorack.Manager {
+		return eurorack.NewManager(filepath.Join(getConfigDir(), "eurorack_state.json"))
+	}
+	eurorackResolveAudioGIDProvider = eurorack.ResolveAudioGID
+	eurorackLookPathProvider        = exec.LookPath
+	eurorackPrepareWrapperProvider  = eurorack.PrepareDockerWrapper
+)
+
+func markCacheContainerEurorack(containerID string) {
+	if containerID == "" {
+		return
+	}
+	existing, ok := globalCache.Get(containerID)
+	if !ok || existing == nil {
+		return
+	}
+	if existing.GetIsEurorack() {
+		return
+	}
+	cp := *existing
+	cp.IsEurorack = true
+	globalCache.Update(containerID, &cp)
+}
+
+func prepareEurorackDevpodEnv() ([]string, func(), error) {
+	audioGID, err := eurorackResolveAudioGIDProvider()
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to resolve host audio GID: %w", err)
+	}
+	realDockerPath, err := eurorackLookPathProvider("docker")
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to locate docker executable: %w", err)
+	}
+	wrapperDir, cleanup, err := eurorackPrepareWrapperProvider(realDockerPath, audioGID)
+	if err != nil {
+		return nil, nil, fmt.Errorf("failed to prepare docker wrapper: %w", err)
+	}
+	newPath := wrapperDir
+	if curPath := os.Getenv("PATH"); curPath != "" {
+		newPath = wrapperDir + string(os.PathListSeparator) + curPath
+	}
+	return []string{"PATH=" + newPath}, cleanup, nil
+}
+
+func runEurorackDevpodUp(repo, repoURL, containerID string) ([]byte, error) {
+	extraEnv, cleanup, err := prepareEurorackDevpodEnv()
+	if err != nil {
+		return nil, err
+	}
+	defer cleanup()
+	return runCommandWithLogEnv(repo, extraEnv, devpodExe, "up", repoURL, "--id", containerID, "--ide", "none", "--recreate")
+}
 
 type DevpodWorkspace struct {
 	ID     string `json:"id"`
@@ -990,6 +1059,60 @@ func run(ctx context.Context, cfg *config) error {
 		log.Printf("Warning: failed to get GitHub client: %v. Change detection will be bypassed.", clientErr)
 	}
 
+	type fetchedIssueResult struct {
+		issue *github.Issue
+		resp  *github.Response
+		err   error
+	}
+	fetchedIssues := make(map[string]fetchedIssueResult)
+
+	eurorackManager := eurorackManagerProvider()
+	powerCtrl := eurorackPowerControllerProvider(cfg)
+	hwProbe := eurorackHardwareProbeProvider(cfg)
+
+	wsInfos := make([]eurorack.WorkspaceInfo, 0, len(workspaces))
+	for _, w := range workspaces {
+		info := eurorack.WorkspaceInfo{ID: w.ID}
+		if projectID, issueNum, ok := parsePeerID(w.ID); ok {
+			if repo, exists := projectRepoMap[projectID]; exists && repo != "" {
+				info.Repo = repo
+				info.IssueNumber = issueNum
+			}
+		}
+		wsInfos = append(wsInfos, info)
+	}
+
+	var issueLookup func(repo string, issueNum int) (open bool, hasEurorackLabel bool, hasContainerReady bool, err error)
+	if client != nil {
+		issueLookup = func(repo string, issueNum int) (bool, bool, bool, error) {
+			parts := strings.Split(repo, "/")
+			if len(parts) != 2 {
+				return false, false, false, fmt.Errorf("invalid repo %q", repo)
+			}
+			owner, repoName := parts[0], parts[1]
+			cid := fmt.Sprintf("%s-%d", repoName, issueNum)
+			res, ok := fetchedIssues[cid]
+			if !ok {
+				issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNum)
+				res = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
+				fetchedIssues[cid] = res
+			}
+			if res.err != nil {
+				return false, false, false, res.err
+			}
+			return res.issue.GetState() == "open", isEurorackIssue(res.issue), hasLabel(res.issue, "container-ready"), nil
+		}
+	}
+
+	if eurorackManager != nil {
+		if recErr := eurorackManager.Reconcile(running, wsInfos, issueLookup); recErr != nil {
+			log.Printf("Warning: failed to reconcile Eurorack state: %v", recErr)
+		}
+		if active := eurorackManager.Active(); active != nil {
+			markCacheContainerEurorack(active.ContainerID)
+		}
+	}
+
 	maxConcurrency := cfg.maxConcurrency
 	if maxConcurrency <= 0 {
 		maxConcurrency = 10
@@ -1100,14 +1223,8 @@ func run(ctx context.Context, cfg *config) error {
 					} else {
 						log.Printf("DEBUG: Successfully fetched %d issues for %s", len(issues), repo)
 						for _, issue := range issues {
-							hasSeraphineLabel := false
-							for _, label := range issue.Labels {
-								if strings.HasPrefix(label.GetName(), "seraphine") {
-									hasSeraphineLabel = true
-									break
-								}
-							}
-							if !hasSeraphineLabel {
+							isEurorack := isEurorackIssue(issue)
+							if !isEurorack && !isSeraphineIssue(issue) {
 								continue
 							}
 
@@ -1119,8 +1236,281 @@ func run(ctx context.Context, cfg *config) error {
 							containerID := fmt.Sprintf("%s-%d", id, issueNumber)
 
 							stateMu.Lock()
-							validIssueContainers[containerID] = true
 							isIssueRunning := running[containerID]
+							stateMu.Unlock()
+
+							if isEurorack && !isIssueRunning {
+								if hasLabel(issue, "container-failed") {
+									logWithPrefix(repo, "Skipping failed Eurorack issue #%d (%s) to avoid retry/power-cycle loop.", issueNumber, containerID)
+									continue
+								}
+								if eurorackManager == nil || !eurorackManager.TryAcquire(containerID, repo, issueNumber) {
+									logWithPrefix(repo, "Deferring Eurorack issue #%d (%s): another Eurorack container holds the active slot.", issueNumber, containerID)
+									continue
+								}
+
+								stateMu.Lock()
+								validIssueContainers[containerID] = true
+								delete(fetchedIssues, containerID)
+								stateMu.Unlock()
+
+								log.Printf("Discovered new issue #%d labeled 'eurorack-' in %s. Provisioning exclusive Eurorack container...", issueNumber, repo)
+								adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-creating", []string{"container-ready", "container-failed", "container-asleep"}, "provisioning eurorack container for issue")
+
+								// Step A: HA Power-On + USB MIDI Readiness Gate.
+								if powerCtrl == nil {
+									powerErr := errors.New("eurorack power controller is nil")
+									logWithPrefix(repo, "Eurorack power-on failed for issue #%d: %v", issueNumber, powerErr)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("eurorack power-on failed: %v", powerErr))
+									wg.Add(1)
+									go func(iNum int, e error) {
+										defer wg.Done()
+										reportEurorackFailure(ctx, client, eurorackPowerOnFailedTitle, owner, repoName, iNum, e, "Stage: Home Assistant switch/turn_on")
+									}(issueNumber, powerErr)
+									continue
+								}
+								if turnOnErr := powerCtrl.TurnOn(ctx); turnOnErr != nil {
+									logWithPrefix(repo, "Eurorack HA power-on failed for issue #%d: %v", issueNumber, turnOnErr)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("eurorack power-on failed: %v", turnOnErr))
+									wg.Add(1)
+									go func(iNum int, e error) {
+										defer wg.Done()
+										reportEurorackFailure(ctx, client, eurorackPowerOnFailedTitle, owner, repoName, iNum, e, "Stage: Home Assistant switch/turn_on")
+									}(issueNumber, turnOnErr)
+									continue
+								}
+								if hwProbe == nil {
+									midiErr := errors.New("eurorack hardware probe is nil")
+									logWithPrefix(repo, "Eurorack USB MIDI check failed for issue #%d: %v", issueNumber, midiErr)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("USB MIDI readiness check failed: %v", midiErr))
+									wg.Add(1)
+									go func(iNum int, e error) {
+										defer wg.Done()
+										reportEurorackFailure(ctx, client, eurorackPowerOnFailedTitle, owner, repoName, iNum, e, "Stage: USB MIDI output readiness check")
+									}(issueNumber, midiErr)
+									continue
+								}
+								midiDev, midiErr := hwProbe.WaitForUSBMIDIOut(ctx)
+								if midiErr != nil {
+									logWithPrefix(repo, "Eurorack USB MIDI output readiness failed for issue #%d: %v", issueNumber, midiErr)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("USB MIDI readiness check failed: %v", midiErr))
+									wg.Add(1)
+									go func(iNum int, e error) {
+										defer wg.Done()
+										reportEurorackFailure(ctx, client, eurorackPowerOnFailedTitle, owner, repoName, iNum, e, "Stage: USB MIDI output readiness check")
+									}(issueNumber, midiErr)
+									continue
+								}
+								logWithPrefix(repo, "Confirmed Eurorack USB MIDI output ready: %s", midiDev)
+
+								// Step B: Audio Input Check (non-HA failure leaves switch untouched).
+								audioDev, audioErr := hwProbe.CheckAudioInput(ctx)
+								if audioErr != nil {
+									logWithPrefix(repo, "Eurorack audio input check failed for issue #%d (leaving HA switch untouched): %v", issueNumber, audioErr)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("audio input check failed: %v", audioErr))
+									wg.Add(1)
+									go func(iNum int, e error) {
+										defer wg.Done()
+										reportStartupFailure(ctx, client, owner, repoName, "", iNum, e, "Eurorack audio capture device unavailable")
+									}(issueNumber, audioErr)
+									continue
+								}
+								logWithPrefix(repo, "Confirmed Eurorack audio capture device ready: %s", audioDev)
+
+								// Step C: Branch + Scoped devpod up (non-HA failure leaves switch untouched).
+								slug, err := deriveFeatureSlug(issue.GetTitle())
+								if err != nil {
+									log.Printf("Failed to derive branch slug for Eurorack issue %d: %v", issueNumber, err)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("failed to derive branch slug: %v", err))
+									wg.Add(1)
+									go func(iNum int, e error) {
+										defer wg.Done()
+										reportStartupFailure(ctx, client, owner, repoName, "", iNum, e, "")
+									}(issueNumber, err)
+									continue
+								}
+
+								branchName := fmt.Sprintf("feature/%s_%d", slug, issueNumber)
+								err = ensureIssueBranchExists(ctx, client, owner, repoName, branchName)
+								if err != nil {
+									log.Printf("Failed to ensure Eurorack issue branch %s exists: %v", branchName, err)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("failed to ensure issue branch %s exists: %v", branchName, err))
+									wg.Add(1)
+									go func(bName string, iNum int, e error) {
+										defer wg.Done()
+										reportStartupFailure(ctx, client, owner, repoName, bName, iNum, e, "")
+									}(branchName, issueNumber, err)
+									continue
+								}
+
+								repoURL := fmt.Sprintf("git@github.com:%s/%s@%s", owner, repoName, branchName)
+								reqProto := &proto.UpRequest{
+									Repo:   repoURL,
+									Branch: branchName,
+									Identifier: &proto.Identifier{
+										Id: &proto.Identifier_IssueNumber{IssueNumber: int32(issueNumber)},
+									},
+								}
+
+								extraEnv, cleanupWrapper, envErr := prepareEurorackDevpodEnv()
+								if envErr != nil {
+									logWithPrefix(repo, "Failed to prepare scoped docker wrapper for Eurorack issue %d (leaving HA switch untouched): %v", issueNumber, envErr)
+									globalCache.Update(containerID, &proto.DevcontainerConfig{
+										Id:           containerID,
+										Request:      reqProto,
+										State:        proto.State_DCM_FAILED,
+										ErrorMessage: envErr.Error(),
+										IsEurorack:   true,
+									})
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("failed to prepare docker wrapper: %v", envErr))
+									wg.Add(1)
+									go func(bName string, iNum int, e error) {
+										defer wg.Done()
+										reportStartupFailure(ctx, client, owner, repoName, bName, iNum, e, "")
+									}(branchName, issueNumber, envErr)
+									continue
+								}
+
+								logWithPrefix(repo, "Launching Eurorack issue container %s on branch %s", containerID, branchName)
+								globalCache.Update(containerID, &proto.DevcontainerConfig{
+									Id:         containerID,
+									Request:    reqProto,
+									State:      proto.State_DCM_CREATING,
+									IsEurorack: true,
+								})
+
+								out, err := func() ([]byte, error) {
+									defer cleanupWrapper()
+									return runCommandWithLogEnv(repo, extraEnv, devpodExe, "up", repoURL, "--id", containerID, "--ide", "none", "--recreate")
+								}()
+								if err != nil {
+									logWithPrefix(repo, "Failed to launch Eurorack devcontainer for issue %d (leaving HA switch untouched): %v (output: %s)", issueNumber, err, string(out))
+									failedCfg := &proto.DevcontainerConfig{
+										Id:           containerID,
+										Request:      reqProto,
+										State:        proto.State_DCM_FAILED,
+										ErrorMessage: err.Error(),
+										IsEurorack:   true,
+									}
+									globalCache.Update(containerID, failedCfg)
+									if delErr := deleteContainer(repo, containerID); delErr != nil {
+										logWithPrefix(repo, "Warning: failed to delete failed Eurorack devcontainer %s: %v", containerID, delErr)
+									}
+									globalCache.Update(containerID, failedCfg)
+									if relErr := eurorackManager.ReleaseFailed(containerID); relErr != nil {
+										logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", containerID, relErr)
+									}
+									adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("devpod up failed: %v", err))
+									wg.Add(1)
+									go func(bName string, iNum int, e error, output string) {
+										defer wg.Done()
+										reportStartupFailure(ctx, client, owner, repoName, bName, iNum, e, output)
+									}(branchName, issueNumber, err, string(out))
+									continue
+								}
+
+								// Step D: Prompt Injection & Health Promotion.
+								globalCache.Update(containerID, &proto.DevcontainerConfig{
+									Id:         containerID,
+									Request:    reqProto,
+									State:      proto.State_DCM_READY,
+									IsEurorack: true,
+								})
+								stateMu.Lock()
+								running[containerID] = true
+								stateMu.Unlock()
+
+								adjustIssueLabels(ctx, client, owner, repoName, issueNumber, "container-ready", []string{"container-creating", "container-failed", "container-asleep"}, "devpod up succeeded")
+
+								if issue.CreatedAt != nil {
+									wg.Add(1)
+									go func(iNum int, t time.Time) {
+										defer wg.Done()
+										if err := postLatencyComment(ctx, client, owner, repoName, iNum, t); err != nil {
+											logWithPrefix(repo, "Warning: failed to post latency comment for issue %d: %v", iNum, err)
+										}
+									}(issueNumber, issue.CreatedAt.Time)
+								}
+								renameDockerContainer(containerID)
+								cmdToInject := cfg.startupCommand
+								if cmdToInject == "" {
+									cmdToInject = eurorackStartupCommand(issueNumber)
+								}
+								wg.Add(1)
+								go func(cid string, iNum int, bName string, rProto *proto.UpRequest) {
+									defer wg.Done()
+									if err := injectStartupCommand(ctx, repo, cid, cmdToInject, proto.Harness_HARNESS_ANTIGRAVITY); err != nil {
+										logWithPrefix(repo, "ERROR: Failed to inject startup command for Eurorack container %s (leaving HA switch untouched): %v", cid, err)
+										if relErr := eurorackManager.ReleaseFailed(cid); relErr != nil {
+											logWithPrefix(repo, "Warning: failed to release Eurorack slot for %s: %v", cid, relErr)
+										}
+										failedCfg := &proto.DevcontainerConfig{
+											Id:           cid,
+											Request:      rProto,
+											State:        proto.State_DCM_FAILED,
+											ErrorMessage: err.Error(),
+											IsEurorack:   true,
+										}
+										globalCache.Update(cid, failedCfg)
+										stateMu.Lock()
+										delete(running, cid)
+										stateMu.Unlock()
+
+										if client != nil && owner != "" && repoName != "" && iNum > 0 {
+											adjustIssueLabels(ctx, client, owner, repoName, iNum, "container-failed", []string{"container-creating", "container-ready", "container-asleep"}, fmt.Sprintf("startup command injection failed: %v", err))
+										}
+										if delErr := deleteContainer(repo, cid); delErr != nil {
+											logWithPrefix(repo, "Warning: failed to delete failed Eurorack devcontainer %s: %v", cid, delErr)
+										}
+										globalCache.Update(cid, failedCfg)
+										if client != nil && owner != "" && repoName != "" {
+											reportStartupFailure(ctx, client, owner, repoName, bName, iNum, err, "")
+										}
+										return
+									}
+									if err := eurorackManager.MarkHealthy(cid); err != nil {
+										logWithPrefix(repo, "Warning: failed to mark Eurorack container %s healthy: %v", cid, err)
+									}
+								}(containerID, issueNumber, branchName, reqProto)
+
+								compositeSHA, found, err := getRepoCompositeSHA(ctx, client, repo, branchName)
+								if err == nil && found {
+									updateAndSaveRepoSHA(containerID, compositeSHA, trackedSHAs)
+								} else if err != nil {
+									logWithPrefix(repo, "Warning: failed to get composite SHA for Eurorack issue container %s on branch %s: %v", containerID, branchName, err)
+								}
+								continue
+							}
+
+							stateMu.Lock()
+							validIssueContainers[containerID] = true
+							if !isIssueRunning {
+								delete(fetchedIssues, containerID)
+							}
 							stateMu.Unlock()
 
 							if !isIssueRunning {
@@ -1227,6 +1617,9 @@ func run(ctx context.Context, cfg *config) error {
 									}
 								}
 							} else {
+								if isEurorack {
+									markCacheContainerEurorack(containerID)
+								}
 								slug, err := deriveFeatureSlug(issue.GetTitle())
 								if err != nil {
 									log.Printf("Failed to derive branch slug for issue %d: %v", issueNumber, err)
@@ -1247,10 +1640,14 @@ func run(ctx context.Context, cfg *config) error {
 										log.Printf("Old tracking: %s", lastSeen)
 										log.Printf("New tracking: %s", compositeSHA)
 
-										err := recreateIssueContainer(ctx, owner, repoName, branchName, containerID, cfg.startupCommand, &wg)
+										err := recreateIssueContainer(ctx, owner, repoName, branchName, containerID, cfg.startupCommand, isEurorack, hwProbe, &wg)
 										if err != nil {
 											log.Printf("Failed to recreate devcontainer for issue %d: %v", issueNumber, err)
-											go reportStartupFailure(ctx, client, owner, repoName, branchName, issueNumber, err, "")
+											wg.Add(1)
+											go func(bName string, iNum int, e error) {
+												defer wg.Done()
+												reportStartupFailure(ctx, client, owner, repoName, bName, iNum, e, "")
+											}(branchName, issueNumber, err)
 										} else {
 											updateAndSaveRepoSHA(containerID, compositeSHA, trackedSHAs)
 										}
@@ -1272,13 +1669,6 @@ func run(ctx context.Context, cfg *config) error {
 		if errList != nil {
 			log.Printf("Warning: failed to list devpod workspaces for hibernation and cleanup: %v", errList)
 		} else {
-			type fetchedIssueResult struct {
-				issue *github.Issue
-				resp  *github.Response
-				err   error
-			}
-			fetchedIssues := make(map[string]fetchedIssueResult)
-
 			// 1. Hibernation Logic
 			type issueContainer struct {
 				id          string
@@ -1310,19 +1700,23 @@ func run(ctx context.Context, cfg *config) error {
 				partsRepo := strings.Split(repo, "/")
 				if len(partsRepo) == 2 {
 					owner, repoName := partsRepo[0], partsRepo[1]
-					issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
-					fetchedIssues[id] = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
-					if errGet == nil {
+					res, ok := fetchedIssues[id]
+					if !ok {
+						issue, resp, errGet := getIssueWithRetry(ctx, client, owner, repoName, issueNumber)
+						res = fetchedIssueResult{issue: issue, resp: resp, err: errGet}
+						fetchedIssues[id] = res
+					}
+					if res.err == nil {
 						runningIssues = append(runningIssues, issueContainer{
 							id:          id,
 							repo:        repo,
 							owner:       owner,
 							repoName:    repoName,
 							issueNumber: issueNumber,
-							updatedAt:   issue.GetUpdatedAt().Time,
+							updatedAt:   res.issue.GetUpdatedAt().Time,
 						})
 					} else {
-						log.Printf("Warning: failed to get issue %d from %s for devpod %s: %v", issueNumber, repo, id, errGet)
+						log.Printf("Warning: failed to get issue %d from %s for devpod %s: %v", issueNumber, repo, id, res.err)
 					}
 				}
 			}
@@ -1384,14 +1778,7 @@ func run(ctx context.Context, cfg *config) error {
 					if res.issue.GetState() == "closed" {
 						shouldCleanup = true
 					} else if !globalCache.IsManual(id) {
-						hasSeraphineLabel := false
-						for _, label := range res.issue.Labels {
-							if strings.HasPrefix(label.GetName(), "seraphine") {
-								hasSeraphineLabel = true
-								break
-							}
-						}
-						if !hasSeraphineLabel {
+						if !isSeraphineIssue(res.issue) && !isEurorackIssue(res.issue) {
 							shouldCleanup = true
 						}
 					}
@@ -2408,9 +2795,25 @@ func recreateContainer(ctx context.Context, repo string, id string, startupCmd s
 	return nil
 }
 
-func recreateIssueContainer(ctx context.Context, owner, repoName, branchName, containerID, startupCmd string, wg *sync.WaitGroup) error {
+func recreateIssueContainer(ctx context.Context, owner, repoName, branchName, containerID, startupCmd string, isEurorack bool, hwProbe eurorack.HardwareProbe, wg *sync.WaitGroup) error {
 	repo := fmt.Sprintf("%s/%s", owner, repoName)
 	logWithPrefix(repo, "Recreating devcontainer for issue container %s on branch %s...", containerID, branchName)
+
+	if isEurorack {
+		if hwProbe == nil {
+			hwProbe = eurorackHardwareProbeProvider(&config{})
+		}
+		if hwProbe == nil {
+			return fmt.Errorf("eurorack hardware probe is nil")
+		}
+		if _, err := hwProbe.WaitForUSBMIDIOut(ctx); err != nil {
+			return fmt.Errorf("eurorack USB MIDI output not ready before recreate: %w", err)
+		}
+		if _, err := hwProbe.CheckAudioInput(ctx); err != nil {
+			return fmt.Errorf("eurorack audio input unavailable before recreate: %w", err)
+		}
+	}
+
 	if err := deleteContainer(repo, containerID); err != nil {
 		logWithPrefix(repo, "Warning: failed to delete container %s before recreating: %v", containerID, err)
 	}
@@ -2429,38 +2832,53 @@ func recreateIssueContainer(ctx context.Context, owner, repoName, branchName, co
 		}
 	}
 	container := &proto.DevcontainerConfig{
-		Id:      containerID,
-		Request: &proto.UpRequest{Repo: repoURL, Branch: branchName, Identifier: identifier},
-		State:   proto.State_DCM_CREATING,
+		Id:         containerID,
+		Request:    &proto.UpRequest{Repo: repoURL, Branch: branchName, Identifier: identifier},
+		State:      proto.State_DCM_CREATING,
+		IsEurorack: isEurorack,
 	}
 	globalCache.Update(containerID, container)
 
 	// Use --recreate to ensure we pull the freshest version of the container from head, avoiding stale caches.
-	out, err := runCommandWithLog(repo, devpodExe, "up", repoURL, "--id", containerID, "--ide", "none", "--recreate")
+	var (
+		out []byte
+		err error
+	)
+	if isEurorack {
+		out, err = runEurorackDevpodUp(repo, repoURL, containerID)
+	} else {
+		out, err = runCommandWithLog(repo, devpodExe, "up", repoURL, "--id", containerID, "--ide", "none", "--recreate")
+	}
 	if err != nil {
-		container.State = proto.State_DCM_FAILED
-		container.ErrorMessage = err.Error()
-		globalCache.Update(containerID, container)
+		globalCache.Update(containerID, &proto.DevcontainerConfig{
+			Id:           containerID,
+			Request:      container.Request,
+			State:        proto.State_DCM_FAILED,
+			ErrorMessage: err.Error(),
+			IsEurorack:   isEurorack,
+		})
 		return fmt.Errorf("%s up failed: %w (output: %s)", devpodExe, err, string(out))
 	}
 
-	container.State = proto.State_DCM_READY
-	globalCache.Update(containerID, container)
+	globalCache.Update(containerID, &proto.DevcontainerConfig{
+		Id:         containerID,
+		Request:    container.Request,
+		State:      proto.State_DCM_READY,
+		IsEurorack: isEurorack,
+	})
 
 	logWithPrefix(repo, "Successfully recreated devcontainer for issue container %s", containerID)
 	renameDockerContainer(containerID)
 
 	cmdToInject := startupCmd
 	if cmdToInject == "" {
-		issueNum := 0
-		parts := strings.Split(containerID, "-")
-		if len(parts) > 0 {
-			if num, err := strconv.Atoi(parts[len(parts)-1]); err == nil {
-				issueNum = num
+		parsedIssueNum := int(issueNum)
+		if parsedIssueNum > 0 {
+			if isEurorack {
+				cmdToInject = eurorackStartupCommand(parsedIssueNum)
+			} else {
+				cmdToInject = fmt.Sprintf(`agy --dangerously-skip-permissions --prompt-interactive "Take a look at the status of issue #%d - if the issue matches any of the labels in the issues.md file, follow the referenced workflow immediately. Otherwise, if there's associated information in the issues.md file, follow those instructions and begin work immediately. Otherwise just suggest a path forward for the issue - do not undertake any implementation work"`, parsedIssueNum)
 			}
-		}
-		if issueNum > 0 {
-			cmdToInject = fmt.Sprintf(`agy --dangerously-skip-permissions --prompt-interactive "Take a look at the status of issue #%d - if the issue matches any of the labels in the issues.md file, follow the referenced workflow immediately. Otherwise, if there's associated information in the issues.md file, follow those instructions and begin work immediately. Otherwise just suggest a path forward for the issue - do not undertake any implementation work"`, issueNum)
 		} else {
 			cmdToInject = defaultIssueStartupCommand
 		}
@@ -3009,6 +3427,18 @@ func logWithPrefix(repo string, format string, args ...interface{}) {
 
 func runCommandWithLog(repo string, name string, args ...string) ([]byte, error) {
 	out, err := runDevpodCommand(name, args...)
+	if len(out) > 0 {
+		for _, line := range strings.Split(string(out), "\n") {
+			if strings.TrimSpace(line) != "" {
+				logWithPrefix(repo, "%s", line)
+			}
+		}
+	}
+	return out, err
+}
+
+func runCommandWithLogEnv(repo string, extraEnv []string, name string, args ...string) ([]byte, error) {
+	out, err := runDevpodCommandWithEnv(extraEnv, name, args...)
 	if len(out) > 0 {
 		for _, line := range strings.Split(string(out), "\n") {
 			if strings.TrimSpace(line) != "" {
