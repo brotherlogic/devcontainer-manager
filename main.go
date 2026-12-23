@@ -286,6 +286,77 @@ func teardownContainer(
 	return false
 }
 
+func teardownWithEurorackPowerOff(
+	ctx context.Context,
+	client *github.Client,
+	eurorackManager *eurorack.Manager,
+	powerCtrl eurorack.PowerController,
+	repo string,
+	containerID string,
+	workspaces []DevpodWorkspace,
+	excludePeers map[string]bool,
+	projectRepoMap map[string]string,
+	running map[string]bool,
+	stateMu *sync.Mutex,
+	trackedSHAs map[string]string,
+	wg *sync.WaitGroup,
+	reason string,
+) bool {
+	wasActive := eurorackManager != nil && eurorackManager.IsActive(containerID)
+	wasHealthy := eurorackManager != nil && eurorackManager.IsHealthy(containerID)
+
+	if wasHealthy {
+		var triggerOwner, triggerRepo string
+		var triggerIssueNum int
+		if active := eurorackManager.Active(); active != nil {
+			if o, r, err := parseOwnerRepo(active.Repo); err == nil {
+				triggerOwner, triggerRepo = o, r
+			}
+			triggerIssueNum = active.IssueNumber
+		}
+		if triggerOwner == "" || triggerRepo == "" {
+			if o, r, err := parseOwnerRepo(repo); err == nil {
+				triggerOwner, triggerRepo = o, r
+			}
+		}
+		if triggerIssueNum == 0 {
+			if _, iNum, ok := parsePeerID(containerID); ok {
+				triggerIssueNum = iNum
+			}
+		}
+
+		var turnOffErr error
+		if powerCtrl == nil {
+			turnOffErr = errors.New("eurorack power controller is nil")
+		} else {
+			turnOffErr = powerCtrl.TurnOff(ctx)
+		}
+		if turnOffErr != nil {
+			logWithPrefix(repo, "Warning: failed to power off Eurorack during %s of %s (rack may still be powered on); continuing container teardown: %v", reason, containerID, turnOffErr)
+			if client != nil {
+				details := fmt.Sprintf("Stage: Home Assistant switch/turn_off during %s of container %s. Warning: the physical Eurorack may still be powered on.", reason, containerID)
+				wg.Add(1)
+				go func(o, r string, iNum int, e error, d string) {
+					defer wg.Done()
+					reportEurorackFailure(ctx, client, eurorackPowerOffFailedTitle, o, r, iNum, e, d)
+				}(triggerOwner, triggerRepo, triggerIssueNum, turnOffErr, details)
+			}
+		}
+	} else if wasActive {
+		logWithPrefix(repo, "Skipping Eurorack power-off during %s of unhealthy container %s (prior startup failure)", reason, containerID)
+	}
+
+	shaChanged := teardownContainer(ctx, repo, containerID, workspaces, excludePeers, projectRepoMap, running, stateMu, trackedSHAs, wg, reason)
+
+	if wasActive && eurorackManager != nil {
+		if clearErr := eurorackManager.Clear(); clearErr != nil {
+			logWithPrefix(repo, "Warning: failed to clear Eurorack active state for %s after %s: %v", containerID, reason, clearErr)
+		}
+	}
+
+	return shaChanged
+}
+
 // parsePeerID extracts the base workspace prefix and issue number from a peer container ID formatted as <baseID>-<issueNum>.
 func parsePeerID(peerID string) (string, int, bool) {
 	lastIdx := strings.LastIndex(peerID, "-")
@@ -1683,6 +1754,10 @@ func run(ctx context.Context, cfg *config) error {
 
 			for _, w := range workspaces {
 				id := w.ID
+				if eurorackManager != nil && eurorackManager.IsActive(id) {
+					log.Printf("Debug: Skipping hibernation for active Eurorack container %s", id)
+					continue
+				}
 				lastIdx := strings.LastIndex(id, "-")
 				if lastIdx == -1 {
 					log.Printf("Debug: Skipping devpod %s: ID does not contain a hyphen for issue number separation", id)
@@ -1708,6 +1783,10 @@ func run(ctx context.Context, cfg *config) error {
 						fetchedIssues[id] = res
 					}
 					if res.err == nil {
+						if isEurorackIssue(res.issue) {
+							log.Printf("Debug: Skipping hibernation for Eurorack issue container %s", id)
+							continue
+						}
 						runningIssues = append(runningIssues, issueContainer{
 							id:          id,
 							repo:        repo,
@@ -1776,7 +1855,11 @@ func run(ctx context.Context, cfg *config) error {
 
 				shouldCleanup := false
 				if res.err == nil {
-					if res.issue.GetState() == "closed" {
+					if eurorackManager != nil && eurorackManager.IsActive(id) {
+						if res.issue.GetState() == "closed" || !isEurorackIssue(res.issue) {
+							shouldCleanup = true
+						}
+					} else if res.issue.GetState() == "closed" {
 						shouldCleanup = true
 					} else if !globalCache.IsManual(id) {
 						if !isSeraphineIssue(res.issue) && !isEurorackIssue(res.issue) {
@@ -1798,7 +1881,7 @@ func run(ctx context.Context, cfg *config) error {
 
 			for _, t := range cleanupTargets {
 				logWithPrefix(t.repo, "Cleaning up finished/unlabeled issue container: %s", t.id)
-				if teardownContainer(ctx, t.repo, t.id, workspaces, cleanupSet, projectRepoMap, running, &stateMu, trackedSHAs, &wg, "cleanup") {
+				if teardownWithEurorackPowerOff(ctx, client, eurorackManager, powerCtrl, t.repo, t.id, workspaces, cleanupSet, projectRepoMap, running, &stateMu, trackedSHAs, &wg, "cleanup") {
 					trackedSHAsChanged = true
 				}
 			}
@@ -1838,6 +1921,18 @@ func run(ctx context.Context, cfg *config) error {
 			u, errURL := url.Parse(cSource)
 			isHTTPSource := errURL == nil && (u.Scheme == "http" || u.Scheme == "https")
 
+			if eurorackManager != nil && eurorackManager.IsActive(cName) && !validIssueContainers[cName] {
+				if projectID, _, ok := parsePeerID(cName); ok && validProjectNames[projectID] {
+					res, fetched := fetchedIssues[cName]
+					isOpenAndEligible := !fetched ||
+						(res.err == nil && res.issue != nil && res.issue.GetState() == "open" && isEurorackIssue(res.issue)) ||
+						(res.err != nil && (res.resp == nil || res.resp.StatusCode != http.StatusNotFound))
+					if isOpenAndEligible {
+						validIssueContainers[cName] = true
+					}
+				}
+			}
+
 			// Check (a): Not in the container list (accounting for issues)
 			inList := validProjectNames[cName] || validIssueContainers[cName] || globalCache.IsManual(cName)
 
@@ -1863,7 +1958,7 @@ func run(ctx context.Context, cfg *config) error {
 
 		for _, t := range extraCleanupTargets {
 			logWithPrefix(t.repo, "Cleaning up container %s (inList: %v, isHTTPSource: %v)", t.id, t.inList, t.isHTTPSource)
-			if teardownContainer(ctx, t.repo, t.id, workspaces, extraExcludePeers, projectRepoMap, running, &stateMu, trackedSHAs, &wg, "extra cleanup") {
+			if teardownWithEurorackPowerOff(ctx, client, eurorackManager, powerCtrl, t.repo, t.id, workspaces, extraExcludePeers, projectRepoMap, running, &stateMu, trackedSHAs, &wg, "extra cleanup") {
 				trackedSHAsChanged = true
 			}
 		}
