@@ -12,12 +12,14 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/brotherlogic/devcontainer-manager/internal/eurorack"
 	"github.com/brotherlogic/devcontainer-manager/proto"
 	srvPkg "github.com/brotherlogic/devcontainer-manager/server"
 	"github.com/google/go-github/v50/github"
@@ -40,7 +42,42 @@ func TestMain(m *testing.M) {
 	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
 		return time.Time{}, fmt.Errorf("fetchRepoPushedAtProvider not mocked in test: %s", repo)
 	}
+	eurorackPowerControllerProvider = func(cfg *config) eurorack.PowerController {
+		return &unmockedEurorackPowerController{}
+	}
+	eurorackHardwareProbeProvider = func(cfg *config) eurorack.HardwareProbe {
+		return &unmockedEurorackHardwareProbe{}
+	}
+	eurorackResolveAudioGIDProvider = func() (string, error) {
+		return "", fmt.Errorf("eurorackResolveAudioGIDProvider not mocked in test")
+	}
+	eurorackLookPathProvider = func(file string) (string, error) {
+		return "", fmt.Errorf("eurorackLookPathProvider not mocked in test: %s", file)
+	}
+	eurorackPrepareWrapperProvider = func(realDockerPath, audioGID string) (string, func(), error) {
+		return "", nil, fmt.Errorf("eurorackPrepareWrapperProvider not mocked in test: %s %s", realDockerPath, audioGID)
+	}
 	os.Exit(m.Run())
+}
+
+type unmockedEurorackPowerController struct{}
+
+func (u *unmockedEurorackPowerController) TurnOn(ctx context.Context) error {
+	return fmt.Errorf("eurorackPowerControllerProvider not mocked in test (TurnOn)")
+}
+
+func (u *unmockedEurorackPowerController) TurnOff(ctx context.Context) error {
+	return fmt.Errorf("eurorackPowerControllerProvider not mocked in test (TurnOff)")
+}
+
+type unmockedEurorackHardwareProbe struct{}
+
+func (u *unmockedEurorackHardwareProbe) WaitForUSBMIDIOut(ctx context.Context) (string, error) {
+	return "", fmt.Errorf("eurorackHardwareProbeProvider not mocked in test (WaitForUSBMIDIOut)")
+}
+
+func (u *unmockedEurorackHardwareProbe) CheckAudioInput(ctx context.Context) (string, error) {
+	return "", fmt.Errorf("eurorackHardwareProbeProvider not mocked in test (CheckAudioInput)")
 }
 
 func TestDefaultTestIsolation_NoLiveGitHubOrExternalCommands(t *testing.T) {
@@ -7767,5 +7804,1153 @@ func TestRun_FetchesSortReposOnceWhenBaseContainerUnstarted(t *testing.T) {
 	}
 	if got := atomic.LoadInt32(&fetchCount); got != 2 {
 		t.Errorf("expected 0 additional pushed_at fetches on second cycle within TTL, got %d total", got)
+	}
+}
+
+type eurorackEventRecorder struct {
+	mu     sync.Mutex
+	events []string
+}
+
+func (r *eurorackEventRecorder) record(event string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	r.events = append(r.events, event)
+}
+
+func (r *eurorackEventRecorder) snapshot() []string {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	out := make([]string, len(r.events))
+	copy(out, r.events)
+	return out
+}
+
+type mockEurorackPowerController struct {
+	mu           sync.Mutex
+	turnOnCalls  int
+	turnOffCalls int
+	turnOnErr    error
+	turnOffErr   error
+	recorder     *eurorackEventRecorder
+}
+
+func (m *mockEurorackPowerController) TurnOn(ctx context.Context) error {
+	m.mu.Lock()
+	m.turnOnCalls++
+	err := m.turnOnErr
+	rec := m.recorder
+	m.mu.Unlock()
+	if rec != nil {
+		rec.record("turn_on")
+	}
+	return err
+}
+
+func (m *mockEurorackPowerController) TurnOff(ctx context.Context) error {
+	m.mu.Lock()
+	m.turnOffCalls++
+	err := m.turnOffErr
+	rec := m.recorder
+	m.mu.Unlock()
+	if rec != nil {
+		rec.record("turn_off")
+	}
+	return err
+}
+
+func (m *mockEurorackPowerController) counts() (onCalls, offCalls int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.turnOnCalls, m.turnOffCalls
+}
+
+type mockEurorackHardwareProbe struct {
+	mu          sync.Mutex
+	midiCalls   int
+	audioCalls  int
+	midiDevice  string
+	midiErr     error
+	audioDevice string
+	audioErr    error
+	recorder    *eurorackEventRecorder
+}
+
+func (m *mockEurorackHardwareProbe) WaitForUSBMIDIOut(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	m.midiCalls++
+	dev, err := m.midiDevice, m.midiErr
+	rec := m.recorder
+	m.mu.Unlock()
+	if rec != nil {
+		rec.record("wait_midi")
+	}
+	return dev, err
+}
+
+func (m *mockEurorackHardwareProbe) CheckAudioInput(ctx context.Context) (string, error) {
+	m.mu.Lock()
+	m.audioCalls++
+	dev, err := m.audioDevice, m.audioErr
+	rec := m.recorder
+	m.mu.Unlock()
+	if rec != nil {
+		rec.record("check_audio")
+	}
+	return dev, err
+}
+
+func (m *mockEurorackHardwareProbe) counts() (midiCalls, audioCalls int) {
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	return m.midiCalls, m.audioCalls
+}
+
+type eurorackTestEnv struct {
+	t           *testing.T
+	configDir   string
+	listFile    string
+	wrapperDir  string
+	recorder    *eurorackEventRecorder
+	power       *mockEurorackPowerController
+	probe       *mockEurorackHardwareProbe
+	manager     *eurorack.Manager
+	mux         *http.ServeMux
+	server      *httptest.Server
+	client      *github.Client
+	mu          sync.Mutex
+	cleanupCnt  int
+	standardUps []string
+	wrappedUps  []string
+	wrappedEnvs [][]string
+	deletes     []string
+	injected    []string
+	addedLabels map[string][]string
+	rmLabels    map[string][]string
+	created          map[string][]*github.IssueRequest
+	openIssues       map[string][]*github.Issue
+	devcontainerJSON string
+	devcontainerSHA  string
+}
+
+func newEurorackTestEnv(t *testing.T, repos []string) *eurorackTestEnv {
+	t.Helper()
+
+	origConfigDir := getConfigDir
+	origCache := globalCache
+	origPollingInterval := pollingInterval
+	origPollingTimeout := pollingTimeout
+	origGHProvider := gitHubClientProvider
+	origListProvider := listOpenIssuesProvider
+	origListAllProvider := listAllOpenIssuesProvider
+	origCmdRunner := commandRunner
+	origCmdRunnerWithEnv := commandRunnerWithEnv
+	origFetchPushedAt := fetchRepoPushedAtProvider
+	origPowerProvider := eurorackPowerControllerProvider
+	origProbeProvider := eurorackHardwareProbeProvider
+	origMgrProvider := eurorackManagerProvider
+	origAudioGIDProvider := eurorackResolveAudioGIDProvider
+	origLookPathProvider := eurorackLookPathProvider
+	origWrapperProvider := eurorackPrepareWrapperProvider
+
+	configDir := t.TempDir()
+	wrapperDir := filepath.Join(t.TempDir(), "docker-wrapper")
+	if err := os.MkdirAll(wrapperDir, 0o755); err != nil {
+		t.Fatalf("failed to create wrapper dir: %v", err)
+	}
+	listFile := filepath.Join(t.TempDir(), "container.list")
+	if err := os.WriteFile(listFile, []byte(strings.Join(repos, "\n")+"\n"), 0o644); err != nil {
+		t.Fatalf("failed to write container list: %v", err)
+	}
+
+	rec := &eurorackEventRecorder{}
+	power := &mockEurorackPowerController{recorder: rec}
+	probe := &mockEurorackHardwareProbe{
+		midiDevice:  "/dev/snd/midiC1D0 (card 1: MIDI Thing V2)",
+		audioDevice: "/dev/snd/pcmC2D0c (card 2: USB Audio)",
+		recorder:    rec,
+	}
+	mgr := eurorack.NewManager(filepath.Join(configDir, "eurorack_state.json"))
+
+	mux := http.NewServeMux()
+	srv := httptest.NewServer(mux)
+	client := github.NewClient(nil)
+	u, _ := url.Parse(srv.URL + "/")
+	client.BaseURL = u
+	client.UploadURL = u
+
+	env := &eurorackTestEnv{
+		t:           t,
+		configDir:   configDir,
+		listFile:    listFile,
+		wrapperDir:  wrapperDir,
+		recorder:    rec,
+		power:       power,
+		probe:       probe,
+		manager:     mgr,
+		mux:         mux,
+		server:      srv,
+		client:      client,
+		addedLabels: make(map[string][]string),
+		rmLabels:    make(map[string][]string),
+		created:     make(map[string][]*github.IssueRequest),
+		openIssues:  make(map[string][]*github.Issue),
+	}
+
+	getConfigDir = func() string { return configDir }
+	globalCache = srvPkg.NewCache()
+	pollingInterval = 5 * time.Millisecond
+	pollingTimeout = 250 * time.Millisecond
+	gitHubClientProvider = func() (*github.Client, error) { return client, nil }
+	fetchRepoPushedAtProvider = func(repo string) (time.Time, error) {
+		return time.Date(2026, 12, 1, 0, 0, 0, 0, time.UTC), nil
+	}
+	eurorackPowerControllerProvider = func(cfg *config) eurorack.PowerController { return power }
+	eurorackHardwareProbeProvider = func(cfg *config) eurorack.HardwareProbe { return probe }
+	eurorackManagerProvider = func() *eurorack.Manager { return mgr }
+	eurorackResolveAudioGIDProvider = func() (string, error) { return "29", nil }
+	eurorackLookPathProvider = func(file string) (string, error) { return "/usr/bin/docker", nil }
+	eurorackPrepareWrapperProvider = func(realDockerPath, audioGID string) (string, func(), error) {
+		if realDockerPath != "/usr/bin/docker" || audioGID != "29" {
+			return "", nil, fmt.Errorf("unexpected wrapper args: %q %q", realDockerPath, audioGID)
+		}
+		return wrapperDir, func() {
+			env.mu.Lock()
+			env.cleanupCnt++
+			env.mu.Unlock()
+		}, nil
+	}
+
+	listOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repo string) ([]*github.Issue, error) {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		key := owner + "/" + repo
+		out := make([]*github.Issue, len(env.openIssues[key]))
+		copy(out, env.openIssues[key])
+		return out, nil
+	}
+	listAllOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repo string) ([]*github.Issue, error) {
+		env.mu.Lock()
+		defer env.mu.Unlock()
+		key := owner + "/" + repo
+		out := make([]*github.Issue, len(env.openIssues[key]))
+		copy(out, env.openIssues[key])
+		return out, nil
+	}
+
+	t.Cleanup(func() {
+		srv.Close()
+		getConfigDir = origConfigDir
+		globalCache = origCache
+		pollingInterval = origPollingInterval
+		pollingTimeout = origPollingTimeout
+		gitHubClientProvider = origGHProvider
+		listOpenIssuesProvider = origListProvider
+		listAllOpenIssuesProvider = origListAllProvider
+		commandRunner = origCmdRunner
+		commandRunnerWithEnv = origCmdRunnerWithEnv
+		fetchRepoPushedAtProvider = origFetchPushedAt
+		eurorackPowerControllerProvider = origPowerProvider
+		eurorackHardwareProbeProvider = origProbeProvider
+		eurorackManagerProvider = origMgrProvider
+		eurorackResolveAudioGIDProvider = origAudioGIDProvider
+		eurorackLookPathProvider = origLookPathProvider
+		eurorackPrepareWrapperProvider = origWrapperProvider
+		resetRepoPushedAtCache()
+	})
+
+	return env
+}
+
+func makeTestIssue(num int, title string, labels []string, assigned bool) *github.Issue {
+	var ghLabels []*github.Label
+	for _, l := range labels {
+		name := l
+		ghLabels = append(ghLabels, &github.Label{Name: &name})
+	}
+	var assignee *github.User
+	var assignees []*github.User
+	if assigned {
+		login := "brotherlogic-automation"
+		assignee = &github.User{Login: &login}
+		assignees = []*github.User{assignee}
+	}
+	state := "open"
+	return &github.Issue{
+		Number:    &num,
+		Title:     &title,
+		State:     &state,
+		Labels:    ghLabels,
+		Assignee:  assignee,
+		Assignees: assignees,
+	}
+}
+
+func (e *eurorackTestEnv) registerRepoGitHubHandlers(owner, repo string) {
+	e.mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/git/ref/", owner, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{"ref":"refs/heads/feature/test","object":{"sha":"deadbeef"}}`)
+	})
+	e.mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/contents/.devcontainer/devcontainer.json", owner, repo), func(w http.ResponseWriter, r *http.Request) {
+		e.mu.Lock()
+		body := e.devcontainerJSON
+		sha := e.devcontainerSHA
+		e.mu.Unlock()
+		if body == "" {
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		w.Header().Set("Content-Type", "application/json")
+		w.WriteHeader(http.StatusOK)
+		encoded := base64.StdEncoding.EncodeToString([]byte(body))
+		fmt.Fprintf(w, `{"type":"file","encoding":"base64","sha":"%s","content":"%s"}`, sha, encoded)
+	})
+	e.mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/contents/devcontainer.json", owner, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusNotFound)
+	})
+	e.mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/issues", owner, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		if r.Method == http.MethodPost {
+			var req github.IssueRequest
+			_ = json.NewDecoder(r.Body).Decode(&req)
+			key := owner + "/" + repo
+			e.mu.Lock()
+			e.created[key] = append(e.created[key], &req)
+			num := 900 + len(e.created[key])
+			title := req.GetTitle()
+			body := req.GetBody()
+			var lbls []*github.Label
+			if req.Labels != nil {
+				for _, l := range *req.Labels {
+					ln := l
+					lbls = append(lbls, &github.Label{Name: &ln})
+				}
+			}
+			st := "open"
+			e.openIssues[key] = append(e.openIssues[key], &github.Issue{
+				Number: &num,
+				Title:  &title,
+				Body:   &body,
+				State:  &st,
+				Labels: lbls,
+			})
+			e.mu.Unlock()
+			w.WriteHeader(http.StatusCreated)
+			_ = json.NewEncoder(w).Encode(&github.Issue{Number: &num, Title: &title, Body: &body})
+			return
+		}
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `[]`)
+	})
+	e.mux.HandleFunc(fmt.Sprintf("/repos/%s/%s/issues/", owner, repo), func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Content-Type", "application/json")
+		rest := strings.TrimPrefix(r.URL.Path, fmt.Sprintf("/repos/%s/%s/issues/", owner, repo))
+		parts := strings.Split(rest, "/")
+		num := parts[0]
+		key := fmt.Sprintf("%s/%s#%s", owner, repo, num)
+		if len(parts) == 1 && r.Method == http.MethodGet {
+			e.mu.Lock()
+			var matched *github.Issue
+			for _, iss := range e.openIssues[owner+"/"+repo] {
+				if fmt.Sprintf("%d", iss.GetNumber()) == num {
+					matched = iss
+					break
+				}
+			}
+			e.mu.Unlock()
+			if matched != nil {
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode(matched)
+				return
+			}
+			w.WriteHeader(http.StatusNotFound)
+			return
+		}
+		if len(parts) >= 2 && parts[1] == "labels" {
+			if r.Method == http.MethodPost {
+				var labels []string
+				_ = json.NewDecoder(r.Body).Decode(&labels)
+				e.mu.Lock()
+				e.addedLabels[key] = append(e.addedLabels[key], labels...)
+				for _, iss := range e.openIssues[owner+"/"+repo] {
+					if fmt.Sprintf("%d", iss.GetNumber()) == num {
+						for _, add := range labels {
+							exists := false
+							for _, existing := range iss.Labels {
+								if existing.GetName() == add {
+									exists = true
+									break
+								}
+							}
+							if !exists {
+								ln := add
+								iss.Labels = append(iss.Labels, &github.Label{Name: &ln})
+							}
+						}
+					}
+				}
+				e.mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				_ = json.NewEncoder(w).Encode([]*github.Label{})
+				return
+			}
+			if r.Method == http.MethodDelete && len(parts) == 3 {
+				lbl := parts[2]
+				e.mu.Lock()
+				e.rmLabels[key] = append(e.rmLabels[key], lbl)
+				for _, iss := range e.openIssues[owner+"/"+repo] {
+					if fmt.Sprintf("%d", iss.GetNumber()) == num {
+						var kept []*github.Label
+						for _, existing := range iss.Labels {
+							if existing.GetName() != lbl {
+								kept = append(kept, existing)
+							}
+						}
+						iss.Labels = kept
+					}
+				}
+				e.mu.Unlock()
+				w.WriteHeader(http.StatusOK)
+				return
+			}
+		}
+		w.WriteHeader(http.StatusOK)
+		fmt.Fprint(w, `{}`)
+	})
+}
+
+func (e *eurorackTestEnv) envHasWrapperPath(extraEnv []string) bool {
+	for _, entry := range extraEnv {
+		if strings.HasPrefix(entry, "PATH=") {
+			val := strings.TrimPrefix(entry, "PATH=")
+			parts := strings.Split(val, string(os.PathListSeparator))
+			return len(parts) > 0 && parts[0] == e.wrapperDir
+		}
+	}
+	return false
+}
+
+func (e *eurorackTestEnv) indexOfEvent(target string) int {
+	for i, ev := range e.recorder.snapshot() {
+		if ev == target {
+			return i
+		}
+	}
+	return -1
+}
+
+func TestRun_Eurorack_HappyPath(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{
+		makeTestIssue(42, "Morph bass patch overnight", []string{"eurorack-morph"}, true),
+	}
+
+	var listCount int32
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			if atomic.AddInt32(&listCount, 1) == 1 {
+				return []byte(`[{"id": "synth"}]`), nil
+			}
+			// After launch, cleanup pass sees synth-42 present.
+			return []byte(`[{"id": "synth"}, {"id": "synth-42"}]`), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			if len(args) >= 3 && strings.Contains(args[2], "{{.ID}}") {
+				return []byte(""), nil
+			}
+			return []byte("synth|sh.loft.devpod.workspace.id=synth\n"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "up" {
+			env.mu.Lock()
+			env.standardUps = append(env.standardUps, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "ssh" {
+			cmdStr := args[len(args)-1]
+			if strings.Contains(cmdStr, "tmux send-keys") {
+				env.recorder.record("inject_prompt")
+				env.mu.Lock()
+				env.injected = append(env.injected, cmdStr)
+				env.mu.Unlock()
+			}
+			return []byte("ok"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "delete" {
+			env.mu.Lock()
+			env.deletes = append(env.deletes, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		return []byte("ok"), nil
+	}
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		env.recorder.record("wrapped_devpod_up")
+		env.mu.Lock()
+		env.wrappedUps = append(env.wrappedUps, name+" "+strings.Join(args, " "))
+		env.wrappedEnvs = append(env.wrappedEnvs, append([]string(nil), extraEnv...))
+		env.mu.Unlock()
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+
+	// Verify exact sequence: TurnOn -> WaitForUSBMIDIOut -> CheckAudioInput -> wrapped devpod up -> inject prompt.
+	wantOrder := []string{"turn_on", "wait_midi", "check_audio", "wrapped_devpod_up", "inject_prompt"}
+	gotEvents := env.recorder.snapshot()
+	if len(gotEvents) != len(wantOrder) {
+		t.Fatalf("unexpected event sequence: got %v, want %v", gotEvents, wantOrder)
+	}
+	for i := range wantOrder {
+		if gotEvents[i] != wantOrder[i] {
+			t.Errorf("event[%d] = %q, want %q (all: %v)", i, gotEvents[i], wantOrder[i], gotEvents)
+		}
+	}
+
+	env.mu.Lock()
+	if len(env.standardUps) != 0 {
+		t.Errorf("expected no standard devpod up calls, got %v", env.standardUps)
+	}
+	if len(env.wrappedUps) != 1 || !strings.Contains(env.wrappedUps[0], "synth-42") {
+		t.Errorf("expected 1 wrapped devpod up for synth-42, got %v", env.wrappedUps)
+	}
+	if len(env.wrappedEnvs) != 1 || !env.envHasWrapperPath(env.wrappedEnvs[0]) {
+		t.Errorf("expected wrapper dir %q prepended to PATH, got %v", env.wrapperDir, env.wrappedEnvs)
+	}
+	if env.cleanupCnt != 1 {
+		t.Errorf("expected wrapper cleanup called once, got %d", env.cleanupCnt)
+	}
+	if len(env.injected) != 1 || !strings.Contains(env.injected[0], "brotherlogic/eurorack") {
+		t.Errorf("expected brotherlogic/eurorack prompt injected, got %v", env.injected)
+	}
+	if len(env.deletes) != 0 {
+		t.Errorf("expected open eurorack- container not to be deleted in cleanup pass, got deletes=%v", env.deletes)
+	}
+	labels := append([]string(nil), env.addedLabels["brotherlogic/synth#42"]...)
+	env.mu.Unlock()
+
+	if len(labels) != 2 || labels[0] != "container-creating" || labels[1] != "container-ready" {
+		t.Errorf("expected labels [container-creating container-ready], got %v", labels)
+	}
+
+	if !env.manager.IsHealthy("synth-42") {
+		t.Errorf("expected synth-42 to be marked healthy in eurorackManager, active=%+v", env.manager.Active())
+	}
+	reloaded := eurorack.NewManager(filepath.Join(env.configDir, "eurorack_state.json"))
+	if err := reloaded.Load(); err != nil {
+		t.Fatalf("failed to reload eurorack_state.json: %v", err)
+	}
+	if !reloaded.IsHealthy("synth-42") {
+		t.Errorf("expected persisted eurorack_state.json to record synth-42 healthy, got %+v", reloaded.Active())
+	}
+
+	cached, ok := globalCache.Get("synth-42")
+	if !ok {
+		t.Fatalf("expected synth-42 in globalCache")
+	}
+	if !cached.GetIsEurorack() || cached.GetState() != proto.State_DCM_READY {
+		t.Errorf("expected cached synth-42 IsEurorack=true & State=DCM_READY, got IsEurorack=%v State=%v", cached.GetIsEurorack(), cached.GetState())
+	}
+}
+
+func TestRun_Eurorack_DualEurorackAndSeraphineLabels(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{
+		makeTestIssue(77, "Dual labeled issue", []string{"eurorack-morph", "seraphine-ready-to-implement"}, true),
+	}
+
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			return []byte(`[{"id": "synth"}]`), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			if len(args) >= 3 && strings.Contains(args[2], "{{.ID}}") {
+				return []byte(""), nil
+			}
+			return []byte("synth|sh.loft.devpod.workspace.id=synth\n"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "up" {
+			env.mu.Lock()
+			env.standardUps = append(env.standardUps, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "ssh" {
+			cmdStr := args[len(args)-1]
+			if strings.Contains(cmdStr, "tmux send-keys") {
+				env.mu.Lock()
+				env.injected = append(env.injected, cmdStr)
+				env.mu.Unlock()
+			}
+			return []byte("ok"), nil
+		}
+		return []byte("ok"), nil
+	}
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		env.mu.Lock()
+		env.wrappedUps = append(env.wrappedUps, name+" "+strings.Join(args, " "))
+		env.wrappedEnvs = append(env.wrappedEnvs, append([]string(nil), extraEnv...))
+		env.mu.Unlock()
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+
+	env.mu.Lock()
+	stdCount := len(env.standardUps)
+	wrapCount := len(env.wrappedUps)
+	injected := append([]string(nil), env.injected...)
+	env.mu.Unlock()
+
+	if stdCount != 0 {
+		t.Errorf("expected 0 standard devpod up calls for dual-labeled issue, got %d", stdCount)
+	}
+	if wrapCount != 1 {
+		t.Errorf("expected exactly 1 wrapped devpod up call for dual-labeled issue, got %d", wrapCount)
+	}
+	if len(injected) != 1 || !strings.Contains(injected[0], "brotherlogic/eurorack") || strings.Contains(injected[0], "brotherlogic/seraphine") {
+		t.Errorf("expected brotherlogic/eurorack prompt only, got %v", injected)
+	}
+	if !env.manager.IsHealthy("synth-77") {
+		t.Errorf("expected synth-77 healthy in eurorackManager")
+	}
+	if cached, ok := globalCache.Get("synth-77"); !ok || !cached.GetIsEurorack() {
+		t.Errorf("expected cached synth-77 with IsEurorack=true, got ok=%v cfg=%+v", ok, cached)
+	}
+}
+
+func TestRun_Eurorack_UnassignedIssueIgnored(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{
+		makeTestIssue(15, "Unassigned eurorack issue", []string{"eurorack-morph"}, false),
+	}
+
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			return []byte(`[{"id": "synth"}]`), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte("synth|sh.loft.devpod.workspace.id=synth\n"), nil
+		}
+		if name == devpodExe && len(args) > 0 && args[0] == "up" {
+			env.mu.Lock()
+			env.standardUps = append(env.standardUps, strings.Join(args, " "))
+			env.mu.Unlock()
+		}
+		return []byte("ok"), nil
+	}
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		env.mu.Lock()
+		env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+		env.mu.Unlock()
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+
+	onCalls, offCalls := env.power.counts()
+	midiCalls, audioCalls := env.probe.counts()
+	if onCalls != 0 || offCalls != 0 || midiCalls != 0 || audioCalls != 0 {
+		t.Errorf("expected zero HA/probe calls, got on=%d off=%d midi=%d audio=%d", onCalls, offCalls, midiCalls, audioCalls)
+	}
+	env.mu.Lock()
+	defer env.mu.Unlock()
+	if len(env.standardUps) != 0 || len(env.wrappedUps) != 0 {
+		t.Errorf("expected zero devpod up calls, got std=%v wrap=%v", env.standardUps, env.wrappedUps)
+	}
+	if len(env.addedLabels) != 0 || len(env.rmLabels) != 0 {
+		t.Errorf("expected zero label updates, got added=%v removed=%v", env.addedLabels, env.rmLabels)
+	}
+	if env.manager.Active() != nil {
+		t.Errorf("expected no active eurorack state, got %+v", env.manager.Active())
+	}
+}
+
+func TestRun_Eurorack_ConcurrentExclusivitySameRepoAndAcrossRepos(t *testing.T) {
+	t.Run("same_repo", func(t *testing.T) {
+		env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+		env.registerRepoGitHubHandlers("brotherlogic", "synth")
+		env.openIssues["brotherlogic/synth"] = []*github.Issue{
+			makeTestIssue(101, "First eurorack task", []string{"eurorack-a"}, true),
+			makeTestIssue(102, "Second eurorack task", []string{"eurorack-b"}, true),
+		}
+
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			if name == devpodExe && len(args) > 0 && args[0] == "list" {
+				return []byte(`[{"id": "synth"}]`), nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				if len(args) >= 3 && strings.Contains(args[2], "{{.ID}}") {
+					return []byte(""), nil
+				}
+				return []byte("synth|sh.loft.devpod.workspace.id=synth\n"), nil
+			}
+			return []byte("ok"), nil
+		}
+		commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+			env.mu.Lock()
+			env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+
+		cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+		if err := run(context.Background(), cfg); err != nil {
+			t.Fatalf("first run error: %v", err)
+		}
+
+		onCalls, _ := env.power.counts()
+		if onCalls != 1 {
+			t.Fatalf("expected exactly 1 TurnOn call, got %d", onCalls)
+		}
+		env.mu.Lock()
+		if len(env.wrappedUps) != 1 || !strings.Contains(env.wrappedUps[0], "synth-101") {
+			t.Fatalf("expected only synth-101 launched, got %v", env.wrappedUps)
+		}
+		if len(env.addedLabels["brotherlogic/synth#102"]) != 0 {
+			t.Fatalf("expected second issue #102 labels untouched, got %v", env.addedLabels["brotherlogic/synth#102"])
+		}
+		env.mu.Unlock()
+
+		// Free the slot and remove issue 101 so issue 102 can launch on the next cycle.
+		if err := env.manager.Clear(); err != nil {
+			t.Fatalf("failed to clear manager: %v", err)
+		}
+		env.mu.Lock()
+		env.openIssues["brotherlogic/synth"] = []*github.Issue{
+			makeTestIssue(102, "Second eurorack task", []string{"eurorack-b"}, true),
+		}
+		env.mu.Unlock()
+
+		if err := run(context.Background(), cfg); err != nil {
+			t.Fatalf("second run error: %v", err)
+		}
+		onCalls, _ = env.power.counts()
+		if onCalls != 2 {
+			t.Fatalf("expected 2 TurnOn calls after slot freed, got %d", onCalls)
+		}
+		env.mu.Lock()
+		if len(env.wrappedUps) != 2 || !strings.Contains(env.wrappedUps[1], "synth-102") {
+			t.Fatalf("expected synth-102 launched on second run, got %v", env.wrappedUps)
+		}
+		env.mu.Unlock()
+	})
+
+	t.Run("cross_repo", func(t *testing.T) {
+		env := newEurorackTestEnv(t, []string{"brotherlogic/repo-a", "brotherlogic/repo-b"})
+		env.registerRepoGitHubHandlers("brotherlogic", "repo-a")
+		env.registerRepoGitHubHandlers("brotherlogic", "repo-b")
+		env.openIssues["brotherlogic/repo-a"] = []*github.Issue{
+			makeTestIssue(201, "Repo A eurorack task", []string{"eurorack-a"}, true),
+		}
+		env.openIssues["brotherlogic/repo-b"] = []*github.Issue{
+			makeTestIssue(202, "Repo B eurorack task", []string{"eurorack-b"}, true),
+		}
+
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			if name == devpodExe && len(args) > 0 && args[0] == "list" {
+				return []byte(`[{"id": "repo-a"}, {"id": "repo-b"}]`), nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				if len(args) >= 3 && strings.Contains(args[2], "{{.ID}}") {
+					return []byte(""), nil
+				}
+				return []byte("repo-a|sh.loft.devpod.workspace.id=repo-a\nrepo-b|sh.loft.devpod.workspace.id=repo-b\n"), nil
+			}
+			return []byte("ok"), nil
+		}
+		commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+			env.mu.Lock()
+			env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+
+		cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5, maxConcurrency: 4}
+		if err := run(context.Background(), cfg); err != nil {
+			t.Fatalf("unexpected run error: %v", err)
+		}
+
+		onCalls, _ := env.power.counts()
+		if onCalls != 1 {
+			t.Fatalf("expected exactly 1 TurnOn across repos, got %d", onCalls)
+		}
+		env.mu.Lock()
+		wrapCount := len(env.wrappedUps)
+		labelsA := len(env.addedLabels["brotherlogic/repo-a#201"])
+		labelsB := len(env.addedLabels["brotherlogic/repo-b#202"])
+		env.mu.Unlock()
+
+		if wrapCount != 1 {
+			t.Fatalf("expected exactly 1 wrapped devpod up across repos, got %d (%v)", wrapCount, env.wrappedUps)
+		}
+		if (labelsA == 0) == (labelsB == 0) {
+			t.Fatalf("expected exactly one issue to be untouched, got labelsA=%d labelsB=%d", labelsA, labelsB)
+		}
+	})
+}
+
+func TestRun_Eurorack_PowerOnAndMIDITimeout_AbortAndSkipRetry(t *testing.T) {
+	cases := []struct {
+		name      string
+		turnOnErr error
+		midiErr   error
+		wantStage string
+	}{
+		{
+			name:      "turn_on_error",
+			turnOnErr: errors.New("HA unreachable"),
+			wantStage: "HA unreachable",
+		},
+		{
+			name:      "midi_timeout",
+			midiErr:   fmt.Errorf("timed out waiting for USB MIDI output: %w", context.DeadlineExceeded),
+			wantStage: "USB MIDI",
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+			env.registerRepoGitHubHandlers("brotherlogic", "synth")
+			env.registerRepoGitHubHandlers("brotherlogic", "eurorack")
+			env.power.turnOnErr = tc.turnOnErr
+			env.probe.midiErr = tc.midiErr
+			env.openIssues["brotherlogic/synth"] = []*github.Issue{
+				makeTestIssue(301, "Power gate failure", []string{"eurorack-morph"}, true),
+			}
+
+			commandRunner = func(name string, args ...string) ([]byte, error) {
+				if name == devpodExe && len(args) > 0 && args[0] == "list" {
+					return []byte(`[{"id": "synth"}]`), nil
+				}
+				if name == "docker" && len(args) > 0 && args[0] == "ps" {
+					return []byte("synth|sh.loft.devpod.workspace.id=synth\n"), nil
+				}
+				return []byte("ok"), nil
+			}
+			commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+				env.mu.Lock()
+				env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+				env.mu.Unlock()
+				return []byte("ok"), nil
+			}
+
+			cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+			if err := run(context.Background(), cfg); err != nil {
+				t.Fatalf("first run error: %v", err)
+			}
+
+			_, audioCalls := env.probe.counts()
+			if audioCalls != 0 {
+				t.Errorf("expected CheckAudioInput not called on power-on/MIDI failure, got %d", audioCalls)
+			}
+			if env.manager.Active() != nil {
+				t.Errorf("expected slot released after failure, got %+v", env.manager.Active())
+			}
+
+			env.mu.Lock()
+			if len(env.wrappedUps) != 0 {
+				t.Errorf("expected no devpod up on power-on/MIDI failure, got %v", env.wrappedUps)
+			}
+			labels := append([]string(nil), env.addedLabels["brotherlogic/synth#301"]...)
+			created := append([]*github.IssueRequest(nil), env.created["brotherlogic/eurorack"]...)
+			env.mu.Unlock()
+
+			if len(labels) == 0 || labels[len(labels)-1] != "container-failed" {
+				t.Errorf("expected container-failed label, got %v", labels)
+			}
+			if len(created) != 1 || created[0].GetTitle() != eurorackPowerOnFailedTitle {
+				t.Fatalf("expected 1 %q issue in brotherlogic/eurorack, got %+v", eurorackPowerOnFailedTitle, created)
+			}
+			if !strings.Contains(created[0].GetBody(), tc.wantStage) {
+				t.Errorf("expected failure body to mention %q, got:\n%s", tc.wantStage, created[0].GetBody())
+			}
+
+			onAfterFirst, _ := env.power.counts()
+
+			// Second poll cycle: issue now carries container-failed -> must skip immediately.
+			if err := run(context.Background(), cfg); err != nil {
+				t.Fatalf("second run error: %v", err)
+			}
+
+			onAfterSecond, _ := env.power.counts()
+			if onAfterSecond != onAfterFirst {
+				t.Errorf("expected no HA TurnOn call on retry cycle with container-failed: before=%d after=%d", onAfterFirst, onAfterSecond)
+			}
+			env.mu.Lock()
+			createdAfter := len(env.created["brotherlogic/eurorack"])
+			upsAfter := len(env.wrappedUps)
+			env.mu.Unlock()
+			if createdAfter != 1 {
+				t.Errorf("expected no duplicate failure issues on retry cycle, got %d", createdAfter)
+			}
+			if upsAfter != 0 {
+				t.Errorf("expected no devpod up on retry cycle, got %d", upsAfter)
+			}
+		})
+	}
+}
+
+func TestRun_Eurorack_NonHAFailures_LeaveSwitchUntouched(t *testing.T) {
+	cases := []struct {
+		name        string
+		audioErr    error
+		devpodUpErr error
+		injectErr   error
+		wantDelete  bool
+	}{
+		{
+			name:       "audio_input_error",
+			audioErr:   errors.New("no ALSA capture device found"),
+			wantDelete: false,
+		},
+		{
+			name:        "devpod_up_error",
+			devpodUpErr: errors.New("docker run failed"),
+			wantDelete:  true,
+		},
+		{
+			name:       "prompt_injection_error",
+			injectErr:  errors.New("tmux send-keys failed"),
+			wantDelete: true,
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+			env.registerRepoGitHubHandlers("brotherlogic", "synth")
+			env.registerRepoGitHubHandlers("brotherlogic", "eurorack")
+			env.probe.audioErr = tc.audioErr
+			env.openIssues["brotherlogic/synth"] = []*github.Issue{
+				makeTestIssue(401, "Non HA failure", []string{"eurorack-morph"}, true),
+			}
+
+			commandRunner = func(name string, args ...string) ([]byte, error) {
+				if name == devpodExe && len(args) > 0 && args[0] == "list" {
+					return []byte(`[{"id": "synth"}]`), nil
+				}
+				if name == "docker" && len(args) > 0 && args[0] == "ps" {
+					if len(args) >= 3 && strings.Contains(args[2], "{{.ID}}") {
+						return []byte(""), nil
+					}
+					return []byte("synth|sh.loft.devpod.workspace.id=synth\n"), nil
+				}
+				if name == devpodExe && len(args) > 0 && args[0] == "delete" {
+					env.mu.Lock()
+					env.deletes = append(env.deletes, strings.Join(args, " "))
+					env.mu.Unlock()
+					return []byte("ok"), nil
+				}
+				if name == devpodExe && len(args) > 0 && args[0] == "ssh" {
+					cmdStr := args[len(args)-1]
+					if tc.injectErr != nil && strings.Contains(cmdStr, "tmux send-keys") {
+						return []byte("send error"), tc.injectErr
+					}
+					if strings.Contains(cmdStr, "cat /tmp/token_usage.json") {
+						return []byte(`{"total_tokens": 10}`), nil
+					}
+					return []byte("ok"), nil
+				}
+				return []byte("ok"), nil
+			}
+			commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+				env.mu.Lock()
+				env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+				env.mu.Unlock()
+				if tc.devpodUpErr != nil {
+					return []byte("up failed output"), tc.devpodUpErr
+				}
+				return []byte("ok"), nil
+			}
+
+			cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+			if err := run(context.Background(), cfg); err != nil {
+				t.Fatalf("unexpected run error: %v", err)
+			}
+
+			_, offCalls := env.power.counts()
+			if offCalls != 0 {
+				t.Errorf("expected HA TurnOff NOT called on %s, got %d", tc.name, offCalls)
+			}
+			if env.manager.Active() != nil {
+				t.Errorf("expected slot released on %s, got %+v", tc.name, env.manager.Active())
+			}
+
+			env.mu.Lock()
+			deletes := append([]string(nil), env.deletes...)
+			labels := append([]string(nil), env.addedLabels["brotherlogic/synth#401"]...)
+			startupIssues := append([]*github.IssueRequest(nil), env.created["brotherlogic/synth"]...)
+			eurorackIssues := append([]*github.IssueRequest(nil), env.created["brotherlogic/eurorack"]...)
+			env.mu.Unlock()
+
+			if tc.wantDelete && len(deletes) != 1 {
+				t.Errorf("expected container deleted once on %s, got %v", tc.name, deletes)
+			}
+			if !tc.wantDelete && len(deletes) != 0 {
+				t.Errorf("expected no container deletion on %s, got %v", tc.name, deletes)
+			}
+			if len(labels) == 0 || labels[len(labels)-1] != "container-failed" {
+				t.Errorf("expected final added label container-failed on %s, got %v", tc.name, labels)
+			}
+			if len(startupIssues) != 1 || startupIssues[0].GetTitle() != "Issue Container Startup Failed" {
+				t.Errorf("expected reportStartupFailure issue in brotherlogic/synth on %s, got %+v", tc.name, startupIssues)
+			}
+			if len(eurorackIssues) != 0 {
+				t.Errorf("expected no Eurorack power-on failure issue on %s, got %+v", tc.name, eurorackIssues)
+			}
+		})
+	}
+}
+
+func TestRun_Eurorack_SHAChangeRecreation(t *testing.T) {
+	cases := []struct {
+		name           string
+		audioErr       error
+		devpodUpErr    error
+		wantFailureRep bool
+	}{
+		{name: "success"},
+		{name: "audio_check_failure", audioErr: errors.New("audio disconnected"), wantFailureRep: true},
+		{name: "devpod_up_failure", devpodUpErr: errors.New("recreate up failed"), wantFailureRep: true},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+			env.openIssues["brotherlogic/synth"] = []*github.Issue{
+				makeTestIssue(501, "Active eurorack run", []string{"eurorack-morph", "container-ready"}, true),
+			}
+
+			// Pre-populate stale SHA for active container synth-501.
+			staleSHAs := map[string]string{"synth-501": "devcontainer.json:oldsha"}
+			if err := saveTrackedSHAs(staleSHAs); err != nil {
+				t.Fatalf("failed to seed tracked_shas.json: %v", err)
+			}
+
+			// Return a new devcontainer.json SHA.
+			env.devcontainerJSON = `{"image":"mcr.microsoft.com/devcontainers/base:ubuntu"}`
+			env.devcontainerSHA = "newsha123"
+			env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+			env.probe.audioErr = tc.audioErr
+
+			commandRunner = func(name string, args ...string) ([]byte, error) {
+				if name == devpodExe && len(args) > 0 && args[0] == "list" {
+					return []byte(`[{"id": "synth"}, {"id": "synth-501"}]`), nil
+				}
+				if name == "docker" && len(args) > 0 && args[0] == "ps" {
+					if len(args) >= 3 && strings.Contains(args[2], "{{.ID}}") {
+						return []byte(""), nil
+					}
+					return []byte("synth|sh.loft.devpod.workspace.id=synth\nsynth-501|sh.loft.devpod.workspace.id=synth-501\n"), nil
+				}
+				if name == devpodExe && len(args) > 0 && args[0] == "up" {
+					env.mu.Lock()
+					env.standardUps = append(env.standardUps, strings.Join(args, " "))
+					env.mu.Unlock()
+					return []byte("ok"), nil
+				}
+				if name == devpodExe && len(args) > 0 && args[0] == "delete" {
+					env.mu.Lock()
+					env.deletes = append(env.deletes, strings.Join(args, " "))
+					env.mu.Unlock()
+					return []byte("ok"), nil
+				}
+				if name == devpodExe && len(args) > 0 && args[0] == "ssh" {
+					cmdStr := args[len(args)-1]
+					if strings.Contains(cmdStr, "tmux send-keys") {
+						env.mu.Lock()
+						env.injected = append(env.injected, cmdStr)
+						env.mu.Unlock()
+					}
+					if strings.Contains(cmdStr, "cat /tmp/token_usage.json") {
+						return []byte(`{"total_tokens": 5}`), nil
+					}
+					return []byte("ok"), nil
+				}
+				return []byte("ok"), nil
+			}
+			commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+				env.mu.Lock()
+				env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+				env.wrappedEnvs = append(env.wrappedEnvs, append([]string(nil), extraEnv...))
+				env.mu.Unlock()
+				if tc.devpodUpErr != nil {
+					return []byte("recreate failed"), tc.devpodUpErr
+				}
+				return []byte("ok"), nil
+			}
+
+			cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+			if err := run(context.Background(), cfg); err != nil {
+				t.Fatalf("unexpected run error: %v", err)
+			}
+
+			// Reconcile should have adopted synth-501 and marked it IsEurorack in cache.
+			if !env.manager.IsActive("synth-501") {
+				t.Errorf("expected synth-501 reconciled as active eurorack container")
+			}
+			onCalls, offCalls := env.power.counts()
+			if onCalls != 0 || offCalls != 0 {
+				t.Errorf("expected no HA TurnOn/TurnOff during recreation, got on=%d off=%d", onCalls, offCalls)
+			}
+			midiCalls, audioCalls := env.probe.counts()
+			if midiCalls != 1 || audioCalls != 1 {
+				t.Errorf("expected MIDI & audio checked once during recreation, got midi=%d audio=%d", midiCalls, audioCalls)
+			}
+
+			env.mu.Lock()
+			stdUps := len(env.standardUps)
+			wrapUps := append([]string(nil), env.wrappedUps...)
+			wrapEnvs := append([][]string(nil), env.wrappedEnvs...)
+			injected := append([]string(nil), env.injected...)
+			deletes := append([]string(nil), env.deletes...)
+			startupIssues := append([]*github.IssueRequest(nil), env.created["brotherlogic/synth"]...)
+			env.mu.Unlock()
+
+			if stdUps != 0 {
+				t.Errorf("expected no standard devpod up during eurorack recreation, got %d", stdUps)
+			}
+
+			cached, ok := globalCache.Get("synth-501")
+			if !ok || !cached.GetIsEurorack() {
+				t.Errorf("expected cached synth-501 to preserve IsEurorack=true, got ok=%v cfg=%+v", ok, cached)
+			}
+
+			if tc.wantFailureRep {
+				if len(startupIssues) != 1 || startupIssues[0].GetTitle() != "Issue Container Startup Failed" {
+					t.Errorf("expected reportStartupFailure on %s, got %+v", tc.name, startupIssues)
+				}
+				if tc.audioErr != nil && len(deletes) != 0 {
+					t.Errorf("expected existing container not deleted when audio check fails before recreate, got %v", deletes)
+				}
+				return
+			}
+
+			if len(wrapUps) != 1 || !strings.Contains(wrapUps[0], "synth-501") {
+				t.Fatalf("expected 1 wrapped devpod up for synth-501, got %v", wrapUps)
+			}
+			if len(wrapEnvs) != 1 || !env.envHasWrapperPath(wrapEnvs[0]) {
+				t.Errorf("expected wrapper dir prepended to PATH on recreate, got %v", wrapEnvs)
+			}
+			if len(injected) != 1 || !strings.Contains(injected[0], "brotherlogic/eurorack") {
+				t.Errorf("expected brotherlogic/eurorack prompt injected on recreate, got %v", injected)
+			}
+		})
 	}
 }
