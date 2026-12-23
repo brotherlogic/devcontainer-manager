@@ -73,6 +73,47 @@ func runDevpodCommand(name string, args ...string) ([]byte, error) {
 	return commandRunner(name, args...)
 }
 
+// runDevpodCommandWithEnv executes commandRunnerWithEnv with mutex locking when calling devpod CLI commands.
+func runDevpodCommandWithEnv(extraEnv []string, name string, args ...string) ([]byte, error) {
+	if isDevpodCommand(name) {
+		devpodMutex.Lock()
+		defer devpodMutex.Unlock()
+	}
+	return commandRunnerWithEnv(extraEnv, name, args...)
+}
+
+func mergeEnv(baseEnv, extraEnv []string) []string {
+	merged := make([]string, 0, len(baseEnv)+len(extraEnv))
+	indexByKey := make(map[string]int, len(baseEnv)+len(extraEnv))
+	add := func(entry string) {
+		eq := strings.IndexByte(entry, '=')
+		if eq <= 0 {
+			merged = append(merged, entry)
+			return
+		}
+		key := entry[:eq]
+		if idx, exists := indexByKey[key]; exists {
+			merged[idx] = entry
+		} else {
+			indexByKey[key] = len(merged)
+			merged = append(merged, entry)
+		}
+	}
+	for _, entry := range baseEnv {
+		add(entry)
+	}
+	for _, entry := range extraEnv {
+		add(entry)
+	}
+	return merged
+}
+
+func defaultCommandRunnerWithEnv(extraEnv []string, name string, args ...string) ([]byte, error) {
+	cmd := exec.Command(name, args...)
+	cmd.Env = mergeEnv(os.Environ(), extraEnv)
+	return cmd.CombinedOutput()
+}
+
 func init() {
 	if _, err := exec.LookPath("devpod-cli"); err == nil {
 		devpodExe = "devpod-cli"
@@ -83,6 +124,8 @@ var commandRunner = func(name string, args ...string) ([]byte, error) {
 	cmd := exec.Command(name, args...)
 	return cmd.CombinedOutput()
 }
+
+var commandRunnerWithEnv = defaultCommandRunnerWithEnv
 
 type DevpodWorkspace struct {
 	ID     string `json:"id"`
@@ -469,9 +512,15 @@ const (
 	defaultIssueAPIPerPage = 100
 )
 
-var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, owner, repoName string) ([]*github.Issue, error) {
+func listOpenIssuesWithFilter(ctx context.Context, client *github.Client, owner, repoName string, assignedOnly bool) ([]*github.Issue, error) {
 	repoPath := fmt.Sprintf("%s/%s", owner, repoName)
-	out, err := commandRunner("gh", "issue", "list", "-R", repoPath, "--state", "open", "--assignee", "*", "--limit", defaultIssueFetchLimit, "--json", "number,title,labels,assignees,body")
+	args := []string{"issue", "list", "-R", repoPath, "--state", "open"}
+	if assignedOnly {
+		args = append(args, "--assignee", "*")
+	}
+	args = append(args, "--limit", defaultIssueFetchLimit, "--json", "number,title,labels,assignees,body")
+
+	out, err := commandRunner("gh", args...)
 	if err == nil {
 		var rawIssues []struct {
 			Number int    `json:"number"`
@@ -519,6 +568,7 @@ var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, ow
 			}
 			return issues, nil
 		} else {
+			err = errUnmarshal
 			log.Printf("Warning: failed to parse JSON from gh issue list for %s: %v. Raw output: %s", repoPath, errUnmarshal, string(out))
 		}
 	} else {
@@ -527,9 +577,13 @@ var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, ow
 
 	if client != nil {
 		log.Printf("Falling back to GitHub HTTP API to list open issues for %s", repoPath)
+		assigneeFilter := ""
+		if assignedOnly {
+			assigneeFilter = "*"
+		}
 		opts := &github.IssueListByRepoOptions{
 			State:    "open",
-			Assignee: "*",
+			Assignee: assigneeFilter,
 			ListOptions: github.ListOptions{
 				PerPage: defaultIssueAPIPerPage,
 			},
@@ -538,6 +592,14 @@ var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, ow
 		return issues, errAPI
 	}
 	return nil, fmt.Errorf("gh command failed (%w) and github client is nil", err)
+}
+
+var listOpenIssuesProvider = func(ctx context.Context, client *github.Client, owner, repoName string) ([]*github.Issue, error) {
+	return listOpenIssuesWithFilter(ctx, client, owner, repoName, true)
+}
+
+var listAllOpenIssuesProvider = func(ctx context.Context, client *github.Client, owner, repoName string) ([]*github.Issue, error) {
+	return listOpenIssuesWithFilter(ctx, client, owner, repoName, false)
 }
 
 var (
@@ -559,12 +621,54 @@ const (
 )
 
 type config struct {
-	once               bool
-	containerList      string
-	maxIssueContainers int
-	startupCommand     string
-	maxConcurrency     int
-	port               int
+	once                 bool
+	containerList        string
+	maxIssueContainers   int
+	startupCommand       string
+	maxConcurrency       int
+	port                 int
+	hassURL              string
+	hassToken            string
+	eurorackSwitchEntity string
+	eurorackMIDIDevice   string
+	eurorackAudioDevice  string
+	eurorackMIDITimeout  time.Duration
+}
+
+func hasLabelPrefix(issue *github.Issue, prefix string) bool {
+	if issue == nil {
+		return false
+	}
+	for _, label := range issue.Labels {
+		if strings.HasPrefix(label.GetName(), prefix) {
+			return true
+		}
+	}
+	return false
+}
+
+func hasLabel(issue *github.Issue, name string) bool {
+	if issue == nil {
+		return false
+	}
+	for _, label := range issue.Labels {
+		if label.GetName() == name {
+			return true
+		}
+	}
+	return false
+}
+
+func isEurorackIssue(issue *github.Issue) bool {
+	return hasLabelPrefix(issue, "eurorack-")
+}
+
+func isSeraphineIssue(issue *github.Issue) bool {
+	return hasLabelPrefix(issue, "seraphine")
+}
+
+func eurorackStartupCommand(issueNum int) string {
+	return fmt.Sprintf(`%s "Take a look at the status of issue #%d - if the label matches any of the workflows in the brotherlogic/eurorack project's .agent/workflows list then you should follow that workflow. Otherwise just suggest a path forward for the issue - do not undertake any implementation work"`, agyInteractivePrefix, issueNum)
 }
 
 // globalCache is a thread-safe in-memory cache protected by sync.RWMutex inside package server.
@@ -733,6 +837,12 @@ func parseFlags(args []string) (*config, error) {
 	startupCommand := fs.String("startup_command", "", "Command to inject into the container's tmux session on startup")
 	maxConcurrency := fs.Int("max-concurrency", 10, "Maximum concurrency limit")
 	port := fs.Int("port", 50051, "The port to run the gRPC server on")
+	hassURL := fs.String("hass_url", os.Getenv("HASS_URL"), "Home Assistant base URL (env: HASS_URL)")
+	hassToken := fs.String("hass_token", os.Getenv("HASS_TOKEN"), "Home Assistant long-lived access token (env: HASS_TOKEN)")
+	eurorackSwitchEntity := fs.String("eurorack_switch_entity", os.Getenv("EURORACK_SWITCH_ENTITY"), "Home Assistant switch entity ID for Eurorack power (env: EURORACK_SWITCH_ENTITY)")
+	eurorackMIDIDevice := fs.String("eurorack_midi_device", os.Getenv("EURORACK_MIDI_DEVICE"), "Optional substring filter for USB MIDI output device (env: EURORACK_MIDI_DEVICE)")
+	eurorackAudioDevice := fs.String("eurorack_audio_device", os.Getenv("EURORACK_AUDIO_DEVICE"), "Optional substring filter for ALSA audio capture device (env: EURORACK_AUDIO_DEVICE)")
+	eurorackMIDITimeout := fs.Duration("eurorack_midi_timeout", 60*time.Second, "Timeout waiting for Eurorack USB MIDI output device to enumerate")
 
 	err := fs.Parse(args)
 	if err != nil {
@@ -745,12 +855,18 @@ func parseFlags(args []string) (*config, error) {
 	}
 
 	return &config{
-		once:               *once,
-		containerList:      *containerList,
-		maxIssueContainers: *maxIssueContainers,
-		startupCommand:     startupCmdVal,
-		maxConcurrency:     *maxConcurrency,
-		port:               *port,
+		once:                 *once,
+		containerList:        *containerList,
+		maxIssueContainers:   *maxIssueContainers,
+		startupCommand:       startupCmdVal,
+		maxConcurrency:       *maxConcurrency,
+		port:                 *port,
+		hassURL:              *hassURL,
+		hassToken:            *hassToken,
+		eurorackSwitchEntity: *eurorackSwitchEntity,
+		eurorackMIDIDevice:   *eurorackMIDIDevice,
+		eurorackAudioDevice:  *eurorackAudioDevice,
+		eurorackMIDITimeout:  *eurorackMIDITimeout,
 	}, nil
 }
 
@@ -2710,6 +2826,171 @@ func createIssueWithDeduplication(ctx context.Context, client *github.Client, de
 	req := &github.IssueRequest{
 		Title:  github.String("Issue Container Startup Failed"),
 		Body:   github.String(bodyStr),
+		Labels: &[]string{"seraphine-bug"},
+	}
+
+	_, _, err = client.Issues.Create(ctx, destOwner, destRepo, req)
+	if err != nil {
+		return fmt.Errorf("failed to create issue: %w", err)
+	}
+
+	return nil
+}
+
+const (
+	eurorackFailureRepoOwner    = "brotherlogic"
+	eurorackFailureRepoName     = "eurorack"
+	eurorackPowerOnFailedTitle  = "Eurorack Power-On Failed"
+	eurorackPowerOffFailedTitle = "Eurorack Power-Off Failed"
+)
+
+// reportEurorackFailure reports Eurorack power-on/power-off failures to brotherlogic/eurorack,
+// falling back to brotherlogic/devcontainer-manager on HTTP 403/404.
+func reportEurorackFailure(ctx context.Context, client *github.Client, title, triggerOwner, triggerRepo string, triggerIssueNum int, err error, details string) {
+	if client == nil {
+		return
+	}
+
+	createErr := createEurorackFailureIssueWithDeduplication(ctx, client, eurorackFailureRepoOwner, eurorackFailureRepoName, title, triggerOwner, triggerRepo, triggerIssueNum, err, details)
+	if createErr != nil {
+		isPermissionError := false
+		var errResponse *github.ErrorResponse
+		if errors.As(createErr, &errResponse) && errResponse.Response != nil {
+			if errResponse.Response.StatusCode == http.StatusForbidden || errResponse.Response.StatusCode == http.StatusNotFound {
+				isPermissionError = true
+			}
+		}
+
+		if isPermissionError {
+			fallbackErr := createEurorackFailureIssueWithDeduplication(ctx, client, "brotherlogic", "devcontainer-manager", title, triggerOwner, triggerRepo, triggerIssueNum, err, details)
+			if fallbackErr != nil {
+				log.Printf("Warning: failed to create Eurorack failure issue %q in fallback repository brotherlogic/devcontainer-manager: %v", title, fallbackErr)
+			}
+		} else {
+			log.Printf("Warning: failed to create Eurorack failure issue %q in %s/%s: %v", title, eurorackFailureRepoOwner, eurorackFailureRepoName, createErr)
+		}
+	}
+}
+
+func isTriggerRefIdentChar(b byte) bool {
+	return (b >= '0' && b <= '9') ||
+		(b >= 'a' && b <= 'z') ||
+		(b >= 'A' && b <= 'Z') ||
+		b == '_' || b == '-'
+}
+
+func containsTriggerRef(body, triggerRef string) bool {
+	if triggerRef == "" {
+		return true
+	}
+	checkPrev := triggerRef[0] != '#'
+	for start := 0; start < len(body); {
+		idx := strings.Index(body[start:], triggerRef)
+		if idx < 0 {
+			return false
+		}
+		absStart := start + idx
+		absEnd := absStart + len(triggerRef)
+		prevOK := !checkPrev || absStart == 0 || (!isTriggerRefIdentChar(body[absStart-1]) && body[absStart-1] != '/')
+		nextOK := absEnd == len(body) || !isTriggerRefIdentChar(body[absEnd])
+		if prevOK && nextOK {
+			return true
+		}
+		start = absStart + 1
+	}
+	return false
+}
+
+func createEurorackFailureIssueWithDeduplication(ctx context.Context, client *github.Client, destOwner, destRepo, title, triggerOwner, triggerRepo string, triggerIssueNum int, failureErr error, details string) error {
+	if client == nil {
+		return fmt.Errorf("github client is nil")
+	}
+
+	issues, err := listAllOpenIssuesProvider(ctx, client, destOwner, destRepo)
+	if err != nil {
+		return fmt.Errorf("failed to list open issues: %w", err)
+	}
+
+	var triggerRef string
+	switch {
+	case triggerOwner != "" && triggerRepo != "" && triggerIssueNum > 0:
+		triggerRef = fmt.Sprintf("%s/%s#%d", triggerOwner, triggerRepo, triggerIssueNum)
+	case triggerOwner != "" && triggerRepo != "":
+		triggerRef = fmt.Sprintf("%s/%s", triggerOwner, triggerRepo)
+	case triggerRepo != "" && triggerIssueNum > 0:
+		triggerRef = fmt.Sprintf("%s#%d", triggerRepo, triggerIssueNum)
+	case triggerIssueNum > 0:
+		triggerRef = fmt.Sprintf("#%d", triggerIssueNum)
+	}
+
+	for _, issue := range issues {
+		if issue.GetTitle() != title {
+			continue
+		}
+		if title == eurorackPowerOffFailedTitle {
+			log.Printf("An open issue %q already exists in %s/%s. Skipping creation.", title, destOwner, destRepo)
+			return nil
+		}
+		if containsTriggerRef(issue.GetBody(), triggerRef) {
+			log.Printf("An open issue %q for %s already exists in %s/%s. Skipping creation.", title, triggerRef, destOwner, destRepo)
+			return nil
+		}
+	}
+
+	const (
+		GitHubIssueBodyLimit = 65000
+		TruncMsg             = "[logs truncated due to size limit] ...\n"
+	)
+
+	if len(details) > GitHubIssueBodyLimit {
+		details = TruncMsg + details[:GitHubIssueBodyLimit-len(TruncMsg)]
+	}
+
+	var containerID string
+	if triggerRepo != "" && triggerIssueNum > 0 {
+		containerID = fmt.Sprintf("%s-%d", triggerRepo, triggerIssueNum)
+	}
+
+	var bodyBuilder strings.Builder
+	switch title {
+	case eurorackPowerOnFailedTitle:
+		bodyBuilder.WriteString("### Eurorack Power-On Failure Report\n\n")
+		if triggerRef != "" {
+			bodyBuilder.WriteString(fmt.Sprintf("* **Triggering Issue:** %s\n", triggerRef))
+		}
+		bodyBuilder.WriteString("* **Failure Stage:** Power-On / USB MIDI Readiness\n\n")
+		bodyBuilder.WriteString("#### Diagnostics\n")
+	case eurorackPowerOffFailedTitle:
+		bodyBuilder.WriteString("### Eurorack Power-Off Failure Alert\n\n")
+		bodyBuilder.WriteString("> **Warning:** Home Assistant failed to turn off the Eurorack switch during healthy teardown. **The physical Eurorack may still be powered on** and should be checked manually.\n\n")
+		if containerID != "" {
+			bodyBuilder.WriteString(fmt.Sprintf("* **Container ID:** `%s`\n", containerID))
+		}
+		if triggerRef != "" {
+			bodyBuilder.WriteString(fmt.Sprintf("* **Triggering Issue:** %s\n", triggerRef))
+		}
+		bodyBuilder.WriteString("\n#### Home Assistant Error / Diagnostics\n")
+	default:
+		bodyBuilder.WriteString(fmt.Sprintf("### %s\n\n", title))
+		if triggerRef != "" {
+			bodyBuilder.WriteString(fmt.Sprintf("* **Triggering Issue:** %s\n", triggerRef))
+		}
+		bodyBuilder.WriteString("\n#### Error / Diagnostics\n")
+	}
+
+	bodyBuilder.WriteString("```\n")
+	if failureErr != nil {
+		bodyBuilder.WriteString(fmt.Sprintf("Error: %v\n", failureErr))
+	}
+	if details != "" {
+		bodyBuilder.WriteString(details)
+		bodyBuilder.WriteString("\n")
+	}
+	bodyBuilder.WriteString("```\n")
+
+	req := &github.IssueRequest{
+		Title:  github.String(title),
+		Body:   github.String(bodyBuilder.String()),
 		Labels: &[]string{"seraphine-bug"},
 	}
 
