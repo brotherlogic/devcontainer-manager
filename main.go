@@ -2013,34 +2013,191 @@ func isNotFoundError(err error, resp *github.Response) bool {
 	return false
 }
 
-// fetchFileContent retrieves the content and SHA of a repository file, returning an error if retrieval fails.
-func fetchFileContent(ctx context.Context, client *github.Client, owner, repo, path string, ref string) (string, string, error) {
-	var opts *github.RepositoryContentGetOptions
-	if ref != "" {
-		opts = &github.RepositoryContentGetOptions{Ref: ref}
+const maxFileContentCacheEntries = 2000
+
+type fileContentCacheKey struct {
+	baseURL string
+	owner   string
+	repo    string
+	ref     string
+	path    string
+}
+
+type fileContentCacheEntry struct {
+	etag       string
+	content    string
+	sha        string
+	hasContent bool
+	lastAccess time.Time
+}
+
+type fileContentETagCache struct {
+	mu      sync.RWMutex
+	entries map[fileContentCacheKey]fileContentCacheEntry
+}
+
+func newFileContentETagCache() *fileContentETagCache {
+	return &fileContentETagCache{
+		entries: make(map[fileContentCacheKey]fileContentCacheEntry),
 	}
-	fileContent, _, _, err := client.Repositories.GetContents(ctx, owner, repo, path, opts)
+}
+
+func (c *fileContentETagCache) Get(key fileContentCacheKey) (fileContentCacheEntry, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	entry, ok := c.entries[key]
+	return entry, ok
+}
+
+func (c *fileContentETagCache) Set(key fileContentCacheKey, entry fileContentCacheEntry) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry.lastAccess = time.Now()
+	if _, exists := c.entries[key]; !exists && len(c.entries) >= maxFileContentCacheEntries {
+		var oldestKey fileContentCacheKey
+		var oldestTime time.Time
+		first := true
+		for k, v := range c.entries {
+			if first || v.lastAccess.Before(oldestTime) {
+				oldestKey = k
+				oldestTime = v.lastAccess
+				first = false
+			}
+		}
+		if !first {
+			delete(c.entries, oldestKey)
+		}
+	}
+	c.entries[key] = entry
+}
+
+func (c *fileContentETagCache) Touch(key fileContentCacheKey, newETag string) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	entry, ok := c.entries[key]
+	if !ok {
+		return
+	}
+	entry.lastAccess = time.Now()
+	if newETag != "" {
+		entry.etag = newETag
+	}
+	c.entries[key] = entry
+}
+
+func (c *fileContentETagCache) Delete(key fileContentCacheKey) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	delete(c.entries, key)
+}
+
+func (c *fileContentETagCache) Reset() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	c.entries = make(map[fileContentCacheKey]fileContentCacheEntry)
+}
+
+var globalFileContentCache = newFileContentETagCache()
+
+// getRepoFileConditional retrieves a repository file's SHA (and optionally decoded content) using HTTP conditional requests (If-None-Match / ETag).
+func getRepoFileConditional(ctx context.Context, client *github.Client, owner, repo, filePath, ref string, needContent bool) (content string, sha string, found bool, resp *github.Response, err error) {
+	var baseURL string
+	if client.BaseURL != nil {
+		baseURL = client.BaseURL.String()
+	}
+	key := fileContentCacheKey{
+		baseURL: baseURL,
+		owner:   owner,
+		repo:    repo,
+		ref:     ref,
+		path:    filePath,
+	}
+
+	escapedPath := (&url.URL{Path: strings.TrimSuffix(filePath, "/")}).String()
+	u := fmt.Sprintf("repos/%s/%s/contents/%s", owner, repo, escapedPath)
+	if ref != "" {
+		u += "?" + url.Values{"ref": {ref}}.Encode()
+	}
+
+	req, err := client.NewRequest("GET", u, nil)
 	if err != nil {
-		return "", "", err
+		return "", "", false, nil, err
+	}
+
+	cached, hasCached := globalFileContentCache.Get(key)
+	canUseCached := hasCached && cached.etag != "" && (!needContent || cached.hasContent)
+	if canUseCached {
+		req.Header.Set("If-None-Match", cached.etag)
+	}
+
+	var rawJSON json.RawMessage
+	resp, err = client.Do(ctx, req, &rawJSON)
+	// go-github's CheckResponse treats 304 Not Modified as an ErrorResponse; handle it before checking err.
+	if resp != nil && resp.StatusCode == http.StatusNotModified && canUseCached {
+		globalFileContentCache.Touch(key, resp.Header.Get("ETag"))
+		return cached.content, cached.sha, true, resp, nil
+	}
+	if err != nil {
+		if isNotFoundError(err, resp) {
+			globalFileContentCache.Delete(key)
+		}
+		return "", "", false, resp, err
+	}
+
+	var fileContent *github.RepositoryContent
+	if fileUnmarshalErr := json.Unmarshal(rawJSON, &fileContent); fileUnmarshalErr != nil {
+		var dirContent []*github.RepositoryContent
+		if dirUnmarshalErr := json.Unmarshal(rawJSON, &dirContent); dirUnmarshalErr == nil {
+			globalFileContentCache.Delete(key)
+			return "", "", false, resp, nil
+		}
+		return "", "", false, resp, fmt.Errorf("unmarshalling repository content: %w", fileUnmarshalErr)
 	}
 	if fileContent == nil {
-		return "", "", fmt.Errorf("file %s not found or not a regular file", path)
+		globalFileContentCache.Delete(key)
+		return "", "", false, resp, nil
 	}
-	content, err := fileContent.GetContent()
+
+	sha = fileContent.GetSHA()
+	if needContent {
+		content, err = fileContent.GetContent()
+		if err != nil {
+			return "", "", false, resp, err
+		}
+	}
+
+	if resp != nil {
+		if etag := resp.Header.Get("ETag"); etag != "" {
+			globalFileContentCache.Set(key, fileContentCacheEntry{
+				etag:       etag,
+				content:    content,
+				sha:        sha,
+				hasContent: needContent,
+			})
+		} else {
+			globalFileContentCache.Delete(key)
+		}
+	}
+
+	return content, sha, true, resp, nil
+}
+
+// fetchFileContent retrieves the content and SHA of a repository file, returning an error if retrieval fails.
+func fetchFileContent(ctx context.Context, client *github.Client, owner, repo, path string, ref string) (string, string, error) {
+	content, sha, found, _, err := getRepoFileConditional(ctx, client, owner, repo, path, ref, true)
 	if err != nil {
 		return "", "", err
 	}
-	return content, fileContent.GetSHA(), nil
+	if !found {
+		return "", "", fmt.Errorf("file %s not found or not a regular file", path)
+	}
+	return content, sha, nil
 }
 
 // getFileSHA retrieves the SHA of a repository file. If the file does not exist (404), it returns ("", false, nil).
 // If a transient API error occurs (e.g. 403 rate limit, 429, 5xx), it returns ("", false, err) to prevent calculating partial composite hashes.
 func getFileSHA(ctx context.Context, client *github.Client, owner, repoName, path string, ref string) (string, bool, error) {
-	var opts *github.RepositoryContentGetOptions
-	if ref != "" {
-		opts = &github.RepositoryContentGetOptions{Ref: ref}
-	}
-	fileContent, _, resp, err := client.Repositories.GetContents(ctx, owner, repoName, path, opts)
+	_, sha, found, resp, err := getRepoFileConditional(ctx, client, owner, repoName, path, ref, false)
 	if err != nil {
 		if isNotFoundError(err, resp) {
 			return "", false, nil
@@ -2048,10 +2205,10 @@ func getFileSHA(ctx context.Context, client *github.Client, owner, repoName, pat
 		log.Printf("Warning: failed to get contents for %s/%s at %s: %v", owner, repoName, path, err)
 		return "", false, err
 	}
-	if fileContent == nil {
+	if !found {
 		return "", false, nil
 	}
-	return fileContent.GetSHA(), true, nil
+	return sha, true, nil
 }
 
 // getRepoCompositeSHA calculates a composite hash of devcontainer configuration and script dependencies.
