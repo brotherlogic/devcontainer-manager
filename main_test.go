@@ -8320,16 +8320,24 @@ func newEurorackTestEnv(t *testing.T, repos []string) *eurorackTestEnv {
 		env.mu.Lock()
 		defer env.mu.Unlock()
 		key := owner + "/" + repo
-		out := make([]*github.Issue, len(env.openIssues[key]))
-		copy(out, env.openIssues[key])
+		var out []*github.Issue
+		for _, iss := range env.openIssues[key] {
+			if iss.GetState() == "" || iss.GetState() == "open" {
+				out = append(out, iss)
+			}
+		}
 		return out, nil
 	}
 	listAllOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repo string) ([]*github.Issue, error) {
 		env.mu.Lock()
 		defer env.mu.Unlock()
 		key := owner + "/" + repo
-		out := make([]*github.Issue, len(env.openIssues[key]))
-		copy(out, env.openIssues[key])
+		var out []*github.Issue
+		for _, iss := range env.openIssues[key] {
+			if iss.GetState() == "" || iss.GetState() == "open" {
+				out = append(out, iss)
+			}
+		}
 		return out, nil
 	}
 
@@ -9247,5 +9255,800 @@ func TestRun_Eurorack_SHAChangeRecreation(t *testing.T) {
 				t.Errorf("expected brotherlogic/eurorack prompt injected on recreate, got %v", injected)
 			}
 		})
+	}
+}
+
+func formatDevpodWorkspaceList(ws []DevpodWorkspace) []byte {
+	data, _ := json.Marshal(ws)
+	return data
+}
+
+func containsStr(slice []string, target string) bool {
+	for _, s := range slice {
+		if s == target {
+			return true
+		}
+	}
+	return false
+}
+
+func hasSlicePrefix(slice []string, substr string) bool {
+	for _, s := range slice {
+		if strings.Contains(s, substr) {
+			return true
+		}
+	}
+	return false
+}
+
+func TestRun_Eurorack_HibernationSkipsActiveEurorackAtCap(t *testing.T) {
+	t.Run("active_eurorack_skipped_at_cap", func(t *testing.T) {
+		env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+		env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+		if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+			t.Fatal("failed to seed active eurorack slot")
+		}
+		if err := env.manager.MarkHealthy("synth-42"); err != nil {
+			t.Fatalf("failed to mark eurorack healthy: %v", err)
+		}
+
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		iss42 := makeTestIssue(42, "Active eurorack session", []string{"eurorack-morph", "container-ready"}, true)
+		iss42.UpdatedAt = &github.Timestamp{Time: now.Add(-3 * time.Hour)}
+		iss10 := makeTestIssue(10, "Old seraphine issue", []string{"seraphine-solve", "container-ready"}, true)
+		iss10.UpdatedAt = &github.Timestamp{Time: now.Add(-2 * time.Hour)}
+		iss11 := makeTestIssue(11, "New seraphine issue", []string{"seraphine-solve", "container-ready"}, true)
+		iss11.UpdatedAt = &github.Timestamp{Time: now.Add(-1 * time.Hour)}
+		env.openIssues["brotherlogic/synth"] = []*github.Issue{iss42, iss10, iss11}
+
+		workspaces := []DevpodWorkspace{
+			{ID: "synth"},
+			{ID: "synth-42"},
+			{ID: "synth-10"},
+			{ID: "synth-11"},
+		}
+		var stopMu sync.Mutex
+		var stops []string
+
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			if name == devpodExe && len(args) > 0 && args[0] == "list" {
+				return formatDevpodWorkspaceList(workspaces), nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return []byte(
+					"synth|sh.loft.devpod.workspace.id=synth\n" +
+						"synth-42|sh.loft.devpod.workspace.id=synth-42\n" +
+						"synth-10|sh.loft.devpod.workspace.id=synth-10\n" +
+						"synth-11|sh.loft.devpod.workspace.id=synth-11\n",
+				), nil
+			}
+			if name == devpodExe && len(args) > 1 && args[0] == "stop" {
+				stopMu.Lock()
+				stops = append(stops, args[1])
+				stopMu.Unlock()
+				return []byte("ok"), nil
+			}
+			if name == devpodExe && len(args) > 0 && args[0] == "delete" {
+				env.mu.Lock()
+				env.deletes = append(env.deletes, strings.Join(args, " "))
+				env.mu.Unlock()
+				return []byte("ok"), nil
+			}
+			return []byte("ok"), nil
+		}
+
+		cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 1}
+		if err := run(context.Background(), cfg); err != nil {
+			t.Fatalf("unexpected run error: %v", err)
+		}
+
+		stopMu.Lock()
+		gotStops := append([]string(nil), stops...)
+		stopMu.Unlock()
+
+		if containsStr(gotStops, "synth-42") {
+			t.Errorf("expected active eurorack container synth-42 NOT to be hibernated, got stops=%v", gotStops)
+		}
+		if !containsStr(gotStops, "synth-10") {
+			t.Errorf("expected oldest seraphine container synth-10 to be hibernated, got stops=%v", gotStops)
+		}
+		if containsStr(gotStops, "synth-11") {
+			t.Errorf("expected newest seraphine container synth-11 NOT to be hibernated at cap=1, got stops=%v", gotStops)
+		}
+
+		env.mu.Lock()
+		lbl42 := append([]string(nil), env.addedLabels["brotherlogic/synth#42"]...)
+		lbl10 := append([]string(nil), env.addedLabels["brotherlogic/synth#10"]...)
+		env.mu.Unlock()
+
+		if containsStr(lbl42, "container-asleep") {
+			t.Errorf("expected synth-42 NOT labeled container-asleep, got %v", lbl42)
+		}
+		if !containsStr(lbl10, "container-asleep") {
+			t.Errorf("expected synth-10 labeled container-asleep, got %v", lbl10)
+		}
+
+		_, offCalls := env.power.counts()
+		if offCalls != 0 {
+			t.Errorf("expected TurnOff not called during hibernation pass, got %d", offCalls)
+		}
+		if !env.manager.IsActive("synth-42") || !env.manager.IsHealthy("synth-42") {
+			t.Errorf("expected synth-42 to remain active and healthy, got active=%v healthy=%v", env.manager.IsActive("synth-42"), env.manager.IsHealthy("synth-42"))
+		}
+	})
+
+	t.Run("eurorack_label_skipped_even_if_not_tracked_active", func(t *testing.T) {
+		env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+		env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+		// Intentionally track a different container as active so synth-44 is only identified via isEurorackIssue(res.issue).
+		if !env.manager.TryAcquire("other-99", "brotherlogic/other", 99) {
+			t.Fatal("failed to seed other active slot")
+		}
+
+		now := time.Date(2026, 12, 22, 12, 0, 0, 0, time.UTC)
+		iss44 := makeTestIssue(44, "Unregistered eurorack issue", []string{"eurorack-test", "container-ready"}, true)
+		iss44.UpdatedAt = &github.Timestamp{Time: now.Add(-3 * time.Hour)}
+		iss10 := makeTestIssue(10, "Old seraphine issue", []string{"seraphine-solve", "container-ready"}, true)
+		iss10.UpdatedAt = &github.Timestamp{Time: now.Add(-2 * time.Hour)}
+		iss11 := makeTestIssue(11, "New seraphine issue", []string{"seraphine-solve", "container-ready"}, true)
+		iss11.UpdatedAt = &github.Timestamp{Time: now.Add(-1 * time.Hour)}
+		env.openIssues["brotherlogic/synth"] = []*github.Issue{iss44, iss10, iss11}
+
+		workspaces := []DevpodWorkspace{
+			{ID: "synth"},
+			{ID: "synth-44"},
+			{ID: "synth-10"},
+			{ID: "synth-11"},
+		}
+		var stopMu sync.Mutex
+		var stops []string
+
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			if name == devpodExe && len(args) > 0 && args[0] == "list" {
+				return formatDevpodWorkspaceList(workspaces), nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return []byte(
+					"synth|sh.loft.devpod.workspace.id=synth\n" +
+						"synth-44|sh.loft.devpod.workspace.id=synth-44\n" +
+						"synth-10|sh.loft.devpod.workspace.id=synth-10\n" +
+						"synth-11|sh.loft.devpod.workspace.id=synth-11\n",
+				), nil
+			}
+			if name == devpodExe && len(args) > 1 && args[0] == "stop" {
+				stopMu.Lock()
+				stops = append(stops, args[1])
+				stopMu.Unlock()
+				return []byte("ok"), nil
+			}
+			return []byte("ok"), nil
+		}
+
+		cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 1}
+		if err := run(context.Background(), cfg); err != nil {
+			t.Fatalf("unexpected run error: %v", err)
+		}
+
+		stopMu.Lock()
+		gotStops := append([]string(nil), stops...)
+		stopMu.Unlock()
+
+		if containsStr(gotStops, "synth-44") {
+			t.Errorf("expected eurorack-labeled container synth-44 NOT to be hibernated, got stops=%v", gotStops)
+		}
+		if !containsStr(gotStops, "synth-10") {
+			t.Errorf("expected oldest seraphine container synth-10 to be hibernated, got stops=%v", gotStops)
+		}
+
+		env.mu.Lock()
+		lbl44 := append([]string(nil), env.addedLabels["brotherlogic/synth#44"]...)
+		env.mu.Unlock()
+		if containsStr(lbl44, "container-asleep") {
+			t.Errorf("expected synth-44 NOT labeled container-asleep, got %v", lbl44)
+		}
+	})
+}
+
+func TestRun_Eurorack_HealthyTeardownOnIssueClose(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+	statePath := filepath.Join(env.configDir, "eurorack_state.json")
+	if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+		t.Fatal("failed to seed active eurorack slot")
+	}
+	if err := env.manager.MarkHealthy("synth-42"); err != nil {
+		t.Fatalf("failed to mark healthy: %v", err)
+	}
+
+	iss := makeTestIssue(42, "Finished overnight morph", []string{"eurorack-morph", "container-ready"}, true)
+	closed := "closed"
+	iss.State = &closed
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{iss}
+
+	var mu sync.Mutex
+	deleted := false
+	var stops []string
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			mu.Lock()
+			isDeleted := deleted
+			mu.Unlock()
+			if isDeleted {
+				return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}}), nil
+			}
+			return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}, {ID: "synth-42"}}), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte("synth|sh.loft.devpod.workspace.id=synth\nsynth-42|sh.loft.devpod.workspace.id=synth-42\n"), nil
+		}
+		if name == devpodExe && len(args) > 1 && args[0] == "stop" {
+			mu.Lock()
+			stops = append(stops, args[1])
+			mu.Unlock()
+			return []byte("ok"), nil
+		}
+		if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+			mu.Lock()
+			if args[1] == "synth-42" {
+				deleted = true
+			}
+			mu.Unlock()
+			env.mu.Lock()
+			env.deletes = append(env.deletes, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+
+	onCalls, offCalls := env.power.counts()
+	if onCalls != 0 || offCalls != 1 {
+		t.Errorf("expected TurnOn=0 TurnOff=1 on healthy closure teardown, got on=%d off=%d", onCalls, offCalls)
+	}
+
+	mu.Lock()
+	gotStops := append([]string(nil), stops...)
+	mu.Unlock()
+	if !containsStr(gotStops, "synth-42") {
+		t.Errorf("expected synth-42 stopped, got %v", gotStops)
+	}
+
+	env.mu.Lock()
+	gotDeletes := append([]string(nil), env.deletes...)
+	env.mu.Unlock()
+	if !hasSlicePrefix(gotDeletes, "synth-42") {
+		t.Errorf("expected synth-42 deleted, got %v", gotDeletes)
+	}
+
+	if env.manager.IsActive("synth-42") || env.manager.Active() != nil {
+		t.Errorf("expected eurorackManager state cleared, got %+v", env.manager.Active())
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected %s removed after teardown, got err=%v", statePath, err)
+	}
+}
+
+func TestRun_Eurorack_HealthyTeardownOnLabelRemoval(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+	statePath := filepath.Join(env.configDir, "eurorack_state.json")
+	if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+		t.Fatal("failed to seed active eurorack slot")
+	}
+	if err := env.manager.MarkHealthy("synth-42"); err != nil {
+		t.Fatalf("failed to mark healthy: %v", err)
+	}
+
+	// Open issue still has seraphine-solve, but eurorack- label was removed.
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{
+		makeTestIssue(42, "Dual label issue after eurorack removed", []string{"seraphine-solve", "container-ready"}, true),
+	}
+
+	var mu sync.Mutex
+	deleted := false
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			mu.Lock()
+			isDeleted := deleted
+			mu.Unlock()
+			if isDeleted {
+				return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}}), nil
+			}
+			return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}, {ID: "synth-42"}}), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte("synth|sh.loft.devpod.workspace.id=synth\nsynth-42|sh.loft.devpod.workspace.id=synth-42\n"), nil
+		}
+		if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+			mu.Lock()
+			if args[1] == "synth-42" {
+				deleted = true
+			}
+			mu.Unlock()
+			env.mu.Lock()
+			env.deletes = append(env.deletes, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("unexpected run error: %v", err)
+	}
+
+	onCalls, offCalls := env.power.counts()
+	if onCalls != 0 || offCalls != 1 {
+		t.Errorf("expected TurnOn=0 TurnOff=1 when eurorack- label removed despite seraphine- remaining, got on=%d off=%d", onCalls, offCalls)
+	}
+	env.mu.Lock()
+	gotDeletes := append([]string(nil), env.deletes...)
+	env.mu.Unlock()
+	if !hasSlicePrefix(gotDeletes, "synth-42") {
+		t.Errorf("expected synth-42 deleted on eurorack- label removal, got %v", gotDeletes)
+	}
+	if env.manager.IsActive("synth-42") || env.manager.Active() != nil {
+		t.Errorf("expected eurorackManager state cleared, got %+v", env.manager.Active())
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected %s removed after teardown, got err=%v", statePath, err)
+	}
+}
+
+func TestRun_Eurorack_TurnOffErrorFilesDeduplicatedAlertAndCompletesTeardown(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+	env.registerRepoGitHubHandlers("brotherlogic", "eurorack")
+
+	env.power.turnOffErr = errors.New("HA 503 service unavailable")
+	if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+		t.Fatal("failed to seed synth-42")
+	}
+	if err := env.manager.MarkHealthy("synth-42"); err != nil {
+		t.Fatalf("failed to mark synth-42 healthy: %v", err)
+	}
+
+	closed := "closed"
+	iss42 := makeTestIssue(42, "Closed eurorack issue 42", []string{"eurorack-morph", "container-ready"}, true)
+	iss42.State = &closed
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{iss42}
+
+	var mu sync.Mutex
+	activeWS := map[string]bool{"synth": true, "synth-42": true}
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			mu.Lock()
+			var ws []DevpodWorkspace
+			for id := range activeWS {
+				ws = append(ws, DevpodWorkspace{ID: id})
+			}
+			mu.Unlock()
+			return formatDevpodWorkspaceList(ws), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			mu.Lock()
+			var lines []string
+			for id := range activeWS {
+				lines = append(lines, fmt.Sprintf("%s|sh.loft.devpod.workspace.id=%s", id, id))
+			}
+			mu.Unlock()
+			return []byte(strings.Join(lines, "\n") + "\n"), nil
+		}
+		if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+			mu.Lock()
+			delete(activeWS, args[1])
+			mu.Unlock()
+			env.mu.Lock()
+			env.deletes = append(env.deletes, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		return []byte("ok"), nil
+	}
+
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("run 1 error: %v", err)
+	}
+
+	_, offCalls := env.power.counts()
+	if offCalls != 1 {
+		t.Fatalf("expected 1 TurnOff call on run 1, got %d", offCalls)
+	}
+	if env.manager.IsActive("synth-42") || env.manager.Active() != nil {
+		t.Errorf("expected state cleared even after TurnOff error, got %+v", env.manager.Active())
+	}
+
+	env.mu.Lock()
+	gotDeletes1 := append([]string(nil), env.deletes...)
+	created1 := append([]*github.IssueRequest(nil), env.created["brotherlogic/eurorack"]...)
+	env.mu.Unlock()
+	if !hasSlicePrefix(gotDeletes1, "synth-42") {
+		t.Errorf("expected synth-42 still deleted despite TurnOff error, got %v", gotDeletes1)
+	}
+	if len(created1) != 1 {
+		t.Fatalf("expected 1 power-off alert issue in brotherlogic/eurorack, got %d (%+v)", len(created1), created1)
+	}
+	if created1[0].GetTitle() != eurorackPowerOffFailedTitle {
+		t.Errorf("expected title %q, got %q", eurorackPowerOffFailedTitle, created1[0].GetTitle())
+	}
+	if created1[0].Labels == nil || !containsStr(*created1[0].Labels, "seraphine-bug") {
+		t.Errorf("expected seraphine-bug label on alert issue, got %v", created1[0].Labels)
+	}
+	body := created1[0].GetBody()
+	if !strings.Contains(body, "still be powered on") {
+		t.Errorf("expected alert body to warn rack may still be powered on, got: %s", body)
+	}
+	if !strings.Contains(body, "synth-42") {
+		t.Errorf("expected alert body to reference synth-42, got: %s", body)
+	}
+
+	// Run 2: deduplication while alert issue remains open.
+	if !env.manager.TryAcquire("synth-43", "brotherlogic/synth", 43) {
+		t.Fatal("failed to seed synth-43")
+	}
+	if err := env.manager.MarkHealthy("synth-43"); err != nil {
+		t.Fatalf("failed to mark synth-43 healthy: %v", err)
+	}
+	iss43 := makeTestIssue(43, "Closed eurorack issue 43", []string{"eurorack-morph", "container-ready"}, true)
+	iss43.State = &closed
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{iss43}
+	mu.Lock()
+	activeWS["synth-43"] = true
+	mu.Unlock()
+
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("run 2 error: %v", err)
+	}
+
+	_, offCalls = env.power.counts()
+	if offCalls != 2 {
+		t.Errorf("expected 2 total TurnOff calls after run 2, got %d", offCalls)
+	}
+	if env.manager.IsActive("synth-43") || env.manager.Active() != nil {
+		t.Errorf("expected state cleared after run 2, got %+v", env.manager.Active())
+	}
+	env.mu.Lock()
+	gotDeletes2 := append([]string(nil), env.deletes...)
+	created2 := append([]*github.IssueRequest(nil), env.created["brotherlogic/eurorack"]...)
+	env.mu.Unlock()
+	if !hasSlicePrefix(gotDeletes2, "synth-43") {
+		t.Errorf("expected synth-43 still deleted despite TurnOff error, got %v", gotDeletes2)
+	}
+	if len(created2) != 1 {
+		t.Errorf("expected deduplicated alert count to remain 1, got %d", len(created2))
+	}
+}
+
+func TestRun_Eurorack_UnhealthyTeardownDoesNotCallTurnOff(t *testing.T) {
+	closed := "closed"
+	cases := []struct {
+		name  string
+		issue *github.Issue
+	}{
+		{
+			name: "issue_closed",
+			issue: func() *github.Issue {
+				i := makeTestIssue(42, "Failed then closed", []string{"eurorack-morph", "container-failed"}, true)
+				i.State = &closed
+				return i
+			}(),
+		},
+		{
+			name:  "label_removed",
+			issue: makeTestIssue(42, "Failed then unlabeled", []string{"seraphine-solve", "container-failed"}, true),
+		},
+	}
+
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+			env.registerRepoGitHubHandlers("brotherlogic", "synth")
+			env.registerRepoGitHubHandlers("brotherlogic", "eurorack")
+
+			// Healthy stays false (simulating prior startup failure).
+			if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+				t.Fatal("failed to seed unhealthy active slot")
+			}
+			env.openIssues["brotherlogic/synth"] = []*github.Issue{tc.issue}
+
+			var mu sync.Mutex
+			deleted := false
+			commandRunner = func(name string, args ...string) ([]byte, error) {
+				if name == devpodExe && len(args) > 0 && args[0] == "list" {
+					mu.Lock()
+					isDeleted := deleted
+					mu.Unlock()
+					if isDeleted {
+						return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}}), nil
+					}
+					return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}, {ID: "synth-42"}}), nil
+				}
+				if name == "docker" && len(args) > 0 && args[0] == "ps" {
+					return []byte("synth|sh.loft.devpod.workspace.id=synth\nsynth-42|sh.loft.devpod.workspace.id=synth-42\n"), nil
+				}
+				if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+					mu.Lock()
+					if args[1] == "synth-42" {
+						deleted = true
+					}
+					mu.Unlock()
+					env.mu.Lock()
+					env.deletes = append(env.deletes, strings.Join(args, " "))
+					env.mu.Unlock()
+					return []byte("ok"), nil
+				}
+				return []byte("ok"), nil
+			}
+
+			cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+			if err := run(context.Background(), cfg); err != nil {
+				t.Fatalf("unexpected run error: %v", err)
+			}
+
+			_, offCalls := env.power.counts()
+			if offCalls != 0 {
+				t.Errorf("expected TurnOff NOT called for unhealthy container teardown, got %d", offCalls)
+			}
+			env.mu.Lock()
+			gotDeletes := append([]string(nil), env.deletes...)
+			alerts := len(env.created["brotherlogic/eurorack"])
+			env.mu.Unlock()
+			if !hasSlicePrefix(gotDeletes, "synth-42") {
+				t.Errorf("expected unhealthy container synth-42 cleaned up, got %v", gotDeletes)
+			}
+			if alerts != 0 {
+				t.Errorf("expected no power-off failure alert, got %d", alerts)
+			}
+			if env.manager.IsActive("synth-42") || env.manager.Active() != nil {
+				t.Errorf("expected unhealthy state cleared after cleanup, got %+v", env.manager.Active())
+			}
+		})
+	}
+}
+
+func TestRun_Eurorack_ExtraCleanupPreservesActiveAndPowersOffWhenTornDown(t *testing.T) {
+	t.Run("preserves_active_open_eligible", func(t *testing.T) {
+		env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+		env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+		if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+			t.Fatal("failed to seed synth-42")
+		}
+		if err := env.manager.MarkHealthy("synth-42"); err != nil {
+			t.Fatalf("failed to mark synth-42 healthy: %v", err)
+		}
+		env.openIssues["brotherlogic/synth"] = []*github.Issue{
+			makeTestIssue(42, "Open eurorack run", []string{"eurorack-morph", "container-ready"}, true),
+		}
+		// Force repo loop listing error so validIssueContainers["synth-42"] is not set by the repo loop.
+		listOpenIssuesProvider = func(ctx context.Context, cl *github.Client, owner, repo string) ([]*github.Issue, error) {
+			return nil, errors.New("transient list failure")
+		}
+
+		commandRunner = func(name string, args ...string) ([]byte, error) {
+			if name == devpodExe && len(args) > 0 && args[0] == "list" {
+				return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}, {ID: "synth-42"}}), nil
+			}
+			if name == "docker" && len(args) > 0 && args[0] == "ps" {
+				return []byte("synth|sh.loft.devpod.workspace.id=synth\nsynth-42|sh.loft.devpod.workspace.id=synth-42\n"), nil
+			}
+			if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+				env.mu.Lock()
+				env.deletes = append(env.deletes, strings.Join(args, " "))
+				env.mu.Unlock()
+				return []byte("ok"), nil
+			}
+			return []byte("ok"), nil
+		}
+
+		cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+		if err := run(context.Background(), cfg); err != nil {
+			t.Fatalf("unexpected run error: %v", err)
+		}
+
+		env.mu.Lock()
+		gotDeletes := append([]string(nil), env.deletes...)
+		env.mu.Unlock()
+		if hasSlicePrefix(gotDeletes, "synth-42") {
+			t.Errorf("expected active open/eligible synth-42 preserved during extra cleanup, got deletes=%v", gotDeletes)
+		}
+		_, offCalls := env.power.counts()
+		if offCalls != 0 {
+			t.Errorf("expected TurnOff not called when synth-42 preserved, got %d", offCalls)
+		}
+		if !env.manager.IsActive("synth-42") {
+			t.Errorf("expected synth-42 to remain active")
+		}
+	})
+
+	for _, tc := range []struct {
+		name       string
+		turnOffErr error
+	}{
+		{name: "powers_off_on_extra_cleanup_success"},
+		{name: "powers_off_on_extra_cleanup_error_alerts_and_deletes", turnOffErr: errors.New("HA timeout")},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			// synth is removed from container.list so synth-42 is targeted by extra cleanup.
+			env := newEurorackTestEnv(t, []string{"brotherlogic/other"})
+			env.registerRepoGitHubHandlers("brotherlogic", "other")
+			env.registerRepoGitHubHandlers("brotherlogic", "synth")
+			env.registerRepoGitHubHandlers("brotherlogic", "eurorack")
+			env.power.turnOffErr = tc.turnOffErr
+
+			if !env.manager.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+				t.Fatal("failed to seed synth-42")
+			}
+			if err := env.manager.MarkHealthy("synth-42"); err != nil {
+				t.Fatalf("failed to mark synth-42 healthy: %v", err)
+			}
+
+			commandRunner = func(name string, args ...string) ([]byte, error) {
+				if name == devpodExe && len(args) > 0 && args[0] == "list" {
+					return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "other"}, {ID: "synth-42"}}), nil
+				}
+				if name == "docker" && len(args) > 0 && args[0] == "ps" {
+					return []byte("other|sh.loft.devpod.workspace.id=other\nsynth-42|sh.loft.devpod.workspace.id=synth-42\n"), nil
+				}
+				if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+					env.mu.Lock()
+					env.deletes = append(env.deletes, strings.Join(args, " "))
+					env.mu.Unlock()
+					return []byte("ok"), nil
+				}
+				return []byte("ok"), nil
+			}
+
+			cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+			if err := run(context.Background(), cfg); err != nil {
+				t.Fatalf("unexpected run error: %v", err)
+			}
+
+			_, offCalls := env.power.counts()
+			if offCalls != 1 {
+				t.Errorf("expected TurnOff called once during extra cleanup, got %d", offCalls)
+			}
+			env.mu.Lock()
+			gotDeletes := append([]string(nil), env.deletes...)
+			alerts := append([]*github.IssueRequest(nil), env.created["brotherlogic/eurorack"]...)
+			env.mu.Unlock()
+			if !hasSlicePrefix(gotDeletes, "synth-42") {
+				t.Errorf("expected synth-42 deleted during extra cleanup, got %v", gotDeletes)
+			}
+			if env.manager.IsActive("synth-42") || env.manager.Active() != nil {
+				t.Errorf("expected state cleared after extra cleanup, got %+v", env.manager.Active())
+			}
+			if tc.turnOffErr != nil {
+				if len(alerts) != 1 || alerts[0].GetTitle() != eurorackPowerOffFailedTitle {
+					t.Errorf("expected 1 %q alert, got %+v", eurorackPowerOffFailedTitle, alerts)
+				}
+			} else if len(alerts) != 0 {
+				t.Errorf("expected no alert on TurnOff success, got %+v", alerts)
+			}
+		})
+	}
+}
+
+func TestRun_Eurorack_DaemonRestartSimulation(t *testing.T) {
+	env := newEurorackTestEnv(t, []string{"brotherlogic/synth"})
+	env.registerRepoGitHubHandlers("brotherlogic", "synth")
+
+	statePath := filepath.Join(env.configDir, "eurorack_state.json")
+	initialMgr := eurorack.NewManager(statePath)
+	if !initialMgr.TryAcquire("synth-42", "brotherlogic/synth", 42) {
+		t.Fatal("failed to persist initial active state")
+	}
+	if err := initialMgr.MarkHealthy("synth-42"); err != nil {
+		t.Fatalf("failed to mark initial state healthy: %v", err)
+	}
+
+	var freshMgr *eurorack.Manager
+	eurorackManagerProvider = func() *eurorack.Manager {
+		freshMgr = eurorack.NewManager(statePath)
+		return freshMgr
+	}
+
+	iss42 := makeTestIssue(42, "Active running eurorack issue", []string{"eurorack-morph", "container-ready"}, true)
+	iss43 := makeTestIssue(43, "Second eurorack issue waiting", []string{"eurorack-lead"}, true)
+	env.openIssues["brotherlogic/synth"] = []*github.Issue{iss42, iss43}
+
+	var mu sync.Mutex
+	deleted42 := false
+	commandRunner = func(name string, args ...string) ([]byte, error) {
+		if name == devpodExe && len(args) > 0 && args[0] == "list" {
+			mu.Lock()
+			isDeleted := deleted42
+			mu.Unlock()
+			if isDeleted {
+				return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}}), nil
+			}
+			return formatDevpodWorkspaceList([]DevpodWorkspace{{ID: "synth"}, {ID: "synth-42"}}), nil
+		}
+		if name == "docker" && len(args) > 0 && args[0] == "ps" {
+			return []byte("synth|sh.loft.devpod.workspace.id=synth\nsynth-42|sh.loft.devpod.workspace.id=synth-42\n"), nil
+		}
+		if name == devpodExe && len(args) > 1 && args[0] == "delete" {
+			mu.Lock()
+			if args[1] == "synth-42" {
+				deleted42 = true
+			}
+			mu.Unlock()
+			env.mu.Lock()
+			env.deletes = append(env.deletes, strings.Join(args, " "))
+			env.mu.Unlock()
+			return []byte("ok"), nil
+		}
+		return []byte("ok"), nil
+	}
+	commandRunnerWithEnv = func(extraEnv []string, name string, args ...string) ([]byte, error) {
+		env.mu.Lock()
+		env.wrappedUps = append(env.wrappedUps, strings.Join(args, " "))
+		env.mu.Unlock()
+		return []byte("ok"), nil
+	}
+
+	// Simulate fresh daemon cache on restart.
+	globalCache = srvPkg.NewCache()
+	cfg := &config{once: true, containerList: env.listFile, maxIssueContainers: 5}
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("cycle 1 error: %v", err)
+	}
+
+	if freshMgr == nil || !freshMgr.IsActive("synth-42") || !freshMgr.IsHealthy("synth-42") {
+		t.Fatalf("expected fresh manager to recognize synth-42 as active and healthy, got %+v", freshMgr.Active())
+	}
+	onCalls, offCalls := env.power.counts()
+	if onCalls != 0 || offCalls != 0 {
+		t.Errorf("expected no HA TurnOn/TurnOff on restart cycle 1, got on=%d off=%d", onCalls, offCalls)
+	}
+	env.mu.Lock()
+	wraps := len(env.wrappedUps)
+	lbl43 := append([]string(nil), env.addedLabels["brotherlogic/synth#43"]...)
+	deletes1 := append([]string(nil), env.deletes...)
+	env.mu.Unlock()
+	if wraps != 0 {
+		t.Errorf("expected second eurorack issue #43 NOT launched, got wrappedUps=%d", wraps)
+	}
+	if containsStr(lbl43, "container-failed") {
+		t.Errorf("expected #43 untouched (no container-failed), got labels=%v", lbl43)
+	}
+	if hasSlicePrefix(deletes1, "synth-42") {
+		t.Errorf("expected synth-42 preserved during cycle 1, got deletes=%v", deletes1)
+	}
+
+	// Cycle 2: close issue #42 and restart again with another fresh manager.
+	closed := "closed"
+	iss42.State = &closed
+	globalCache = srvPkg.NewCache()
+	if err := run(context.Background(), cfg); err != nil {
+		t.Fatalf("cycle 2 error: %v", err)
+	}
+
+	_, offCalls = env.power.counts()
+	if offCalls != 1 {
+		t.Errorf("expected TurnOff=1 when #42 closed after restart, got %d", offCalls)
+	}
+	env.mu.Lock()
+	deletes2 := append([]string(nil), env.deletes...)
+	env.mu.Unlock()
+	if !hasSlicePrefix(deletes2, "synth-42") {
+		t.Errorf("expected synth-42 deleted in cycle 2, got deletes=%v", deletes2)
+	}
+	if freshMgr.IsActive("synth-42") || freshMgr.Active() != nil {
+		t.Errorf("expected fresh manager state cleared after teardown, got %+v", freshMgr.Active())
+	}
+	if _, err := os.Stat(statePath); !errors.Is(err, os.ErrNotExist) {
+		t.Errorf("expected %s removed after cycle 2 teardown, got err=%v", statePath, err)
 	}
 }
