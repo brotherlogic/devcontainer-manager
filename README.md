@@ -28,6 +28,14 @@
 *   **Periodic Disk Cleanup & High Disk Usage Alerting:** Automatically runs targeted Docker prune routines (container, image, and builder prune) and checks host disk usage via `df -h /` on a 1-hour periodic schedule. Automatically files a GitHub issue on `brotherlogic/devcontainer-manager` if host disk usage strictly exceeds 85% capacity.
 *   **Peer Container Closure Notification:** When an issue devcontainer is cleaned up (due to issue closure or removal of seraphine labels), automatically discovers peer issue containers for the same repository and asynchronously injects an `"Issue #<number> has been updated, please refresh"` notification into active/running peer containers' tmux sessions (retrying transient `devpod ssh` / tmux errors with exponential backoff), as well as waking up (`devpod up <peerID> --ide none`), injecting the prompt with backoff retries, and immediately re-hibernating asleep (`container-asleep`) containers while preserving their state labels.
 *   **Standalone Daemon & Local Workspace Preservation:** Preserves standalone daemon workspaces (IDs ending with `-daemon`, such as `hometheatre-daemon`) and workspaces provisioned from a local folder (`source.localFolder != ""`) during the extra cleanup pass so host service daemons and local workspaces are not torn down.
+*   **Eurorack Issue Devcontainers (`eurorack-` Lifecycle):** Coordinates physical Eurorack power and hardware access for open, assigned issues carrying any `eurorack-` prefixed label (standalone or combined with `seraphine` labels, with `eurorack-` taking precedence):
+    *   **Single-Container Exclusivity:** Allows at most one active `eurorack-` container across all managed repositories. Additional eligible `eurorack-` issues wait untouched until the active container is torn down, and issues already labeled `container-failed` are skipped to prevent retry and power-cycling loops.
+    *   **Home Assistant Power-On & USB MIDI Readiness Gate:** Before starting the container, calls Home Assistant `switch/turn_on` for the configured entity and polls host ALSA state (`/dev/snd/midiC*D*` and `/proc/asound`) up to `-eurorack_midi_timeout` (default `60s`) until a USB MIDI output port is active.
+    *   **Audio Capture Verification & `/dev/snd` Passthrough:** Verifies host ALSA audio capture availability (`/dev/snd/pcmC*D*c`, with optional substring filtering) and wraps `devpod up` with a scoped `docker` shim injecting `-v /dev/snd:/dev/snd`, `--device-cgroup-rule=c 116:* rmw`, and `--group-add <host-audio-gid>`.
+    *   **Workflow Prompting:** Injects a startup prompt directing the agent to follow matching workflows in `brotherlogic/eurorack`'s `.agent/workflows` list.
+    *   **Hibernation Exemption:** Unconditionally exempts active `eurorack-` containers from hibernation (`container-asleep`), even when standard issue containers reach `-max_issue_containers`.
+    *   **Healthy-Teardown Power-Off:** Calls Home Assistant `switch/turn_off` only when tearing down a healthy `eurorack-` container (triggered by issue closure or removal of the `eurorack-` label). Non-Home Assistant startup failures leave the Home Assistant switch state untouched.
+    *   **Failure Reporting:** Reports deduplicated, unassigned-safe `Eurorack Power-On Failed` and `Eurorack Power-Off Failed` issues to `brotherlogic/eurorack` (falling back to `brotherlogic/devcontainer-manager` on HTTP 403/404). If power-off fails during healthy teardown, the alert warns that the rack may still be powered on and container teardown still proceeds.
 ---
 
 ## 🛠️ Architecture & Workflow
@@ -81,6 +89,17 @@ To verify that the service is running successfully:
 systemctl --user status devcontainer-manager
 ```
 
+To configure optional Home Assistant credentials and Eurorack device filters without hardcoding secrets in the systemd unit file, create `~/.config/devcontainer-manager/env` (loaded via `EnvironmentFile=-%h/.config/devcontainer-manager/env`, where the leading `-` allows the service to start even if the file is absent):
+
+```bash
+HASS_URL=http://homeassistant.local:8123
+HASS_TOKEN=your-long-lived-access-token
+EURORACK_SWITCH_ENTITY=switch.eurorack_power
+# Optional substring filters:
+# EURORACK_MIDI_DEVICE=MIDI Thing
+# EURORACK_AUDIO_DEVICE=USB Audio
+```
+
 ### 2. Manual Startup
 For manual runs or local debugging, you can build and run the binary directly:
 
@@ -105,6 +124,12 @@ The manager supports configuration via the following command-line flags:
 | `-startup_command` | `string` | `""` | A shell command to inject dynamically into the container's primary tmux session once it is active. |
 | `-max-concurrency` | `int` | `10` | The maximum number of concurrent repository processing threads/goroutines. |
 | `-port` | `int` | `50051` | The port to run the gRPC dashboard service on. |
+| `-hass_url` | `string` | `""` (`HASS_URL`) | Home Assistant base URL (falls back to `HASS_URL`). |
+| `-hass_token` | `string` | `""` (`HASS_TOKEN`) | Home Assistant long-lived access token (falls back to `HASS_TOKEN`). |
+| `-eurorack_switch_entity` | `string` | `""` (`EURORACK_SWITCH_ENTITY`) | Home Assistant switch entity ID for Eurorack power (falls back to `EURORACK_SWITCH_ENTITY`). |
+| `-eurorack_midi_device` | `string` | `""` (`EURORACK_MIDI_DEVICE`) | Optional substring filter for matching the host ALSA USB MIDI output device (falls back to `EURORACK_MIDI_DEVICE`). |
+| `-eurorack_audio_device` | `string` | `""` (`EURORACK_AUDIO_DEVICE`) | Optional substring filter for matching the host ALSA audio capture device (falls back to `EURORACK_AUDIO_DEVICE`). |
+| `-eurorack_midi_timeout` | `duration` | `60s` | Timeout waiting for the Eurorack USB MIDI output device to enumerate after power-on. |
 
 ---
 
@@ -117,6 +142,10 @@ DCM keeps track of the active configurations it processes to prevent redundant r
     ```bash
     rm ~/.config/devcontainer-manager/tracked_shas.json
     ```
+
+DCM also persists active `eurorack-` container state:
+*   **Location:** `~/.config/devcontainer-manager/eurorack_state.json`.
+*   **Behavior:** Atomically records the active `eurorack-` container ID, repository, issue number, health status, and start time so daemon restarts reconcile running workspaces, preserve single-container exclusivity, and avoid premature power-off before healthy teardown.
 
 ## 🧹 Disk Monitoring & High Disk Usage Alerting
 

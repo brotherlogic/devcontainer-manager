@@ -14,5 +14,7 @@ RestartSec=10
 Environment="DISPLAY=:0"
 Environment="DBUS_SESSION_BUS_ADDRESS=unix:path=/run/user/%U/bus"
 Environment="PATH=%h/.local/bin:/usr/local/bin:/usr/bin:/bin"
+# Optional environment file for secrets such as Home Assistant credentials (HASS_URL, HASS_TOKEN, EURORACK_SWITCH_ENTITY)
+EnvironmentFile=-%h/.config/devcontainer-manager/env
 [Install]
 WantedBy=default.target

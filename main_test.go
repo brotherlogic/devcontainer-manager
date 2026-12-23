@@ -10052,3 +10052,47 @@ func TestRun_Eurorack_DaemonRestartSimulation(t *testing.T) {
 		t.Errorf("expected %s removed after cycle 2 teardown, got err=%v", statePath, err)
 	}
 }
+
+func TestEurorackServiceFileAndReadme(t *testing.T) {
+	serviceBytes, err := os.ReadFile("service-file")
+	if err != nil {
+		t.Fatalf("failed to read service-file: %v", err)
+	}
+	serviceContent := string(serviceBytes)
+	wantServiceLine := "EnvironmentFile=-%h/.config/devcontainer-manager/env"
+	if !strings.Contains(serviceContent, wantServiceLine) {
+		t.Errorf("service-file missing required line %q", wantServiceLine)
+	}
+
+	readmeBytes, err := os.ReadFile("README.md")
+	if err != nil {
+		t.Fatalf("failed to read README.md: %v", err)
+	}
+	readmeContent := string(readmeBytes)
+
+	requiredReadmeSubstrings := []string{
+		"-hass_url",
+		"-hass_token",
+		"-eurorack_switch_entity",
+		"-eurorack_midi_device",
+		"-eurorack_audio_device",
+		"-eurorack_midi_timeout",
+		"HASS_URL",
+		"HASS_TOKEN",
+		"EURORACK_SWITCH_ENTITY",
+		"EURORACK_MIDI_DEVICE",
+		"EURORACK_AUDIO_DEVICE",
+		"eurorack-",
+		"/dev/snd",
+		"brotherlogic/eurorack",
+		"eurorack_state.json",
+		"~/.config/devcontainer-manager/env",
+		"Eurorack Power-On Failed",
+		"Eurorack Power-Off Failed",
+	}
+	for _, want := range requiredReadmeSubstrings {
+		if !strings.Contains(readmeContent, want) {
+			t.Errorf("README.md missing expected Eurorack documentation reference %q", want)
+		}
+	}
+}
